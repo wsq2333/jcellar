@@ -1,0 +1,383 @@
+/*
+ * JuiceFS, Copyright 2022 Juicedata, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package node
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"sync"
+	"syscall"
+	"time"
+
+	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
+	"github.com/wsq2333/jcellar/pkg/cachegroup/auth"
+)
+
+type Config struct {
+	Directory                                                           string
+	DiskBytes, WorkBytes, BackgroundBytes                               int64
+	MaxJobs, BackgroundJobs, BackgroundWorkers, MaxWaiters, MaxRequests int
+	WorkTimeout                                                         time.Duration
+}
+type Stats struct {
+	CachedHits, CachedMisses, CachedBytes                 uint64
+	Load, Through                                         auth.SourceRead
+	Merged, Corrupt, Published, PublishFailed, LoadFailed uint64
+}
+type policy interface {
+	Authorize(auth.Peer, cg.Request) error
+	ReadBlockForPeer(context.Context, auth.Peer, cg.Request, *auth.SourceRead) ([]byte, error)
+}
+type store interface {
+	read(block) ([]byte, cg.Status)
+	publish(block, []byte) error
+}
+type flight struct {
+	ctx        context.Context
+	cancel     context.CancelFunc
+	ready      chan struct{}
+	data       []byte
+	status     cg.Status
+	background bool // an admitted SubmitLoad owns the work independently of readers
+	waiters    int
+	finished   bool
+}
+type Node struct {
+	cfg              Config
+	transportPolicy  *auth.Policy
+	policy           policy
+	disk             store
+	owned            *disk
+	ctx              context.Context
+	cancel           context.CancelFunc
+	mu               sync.Mutex
+	jobs             map[block]*flight
+	count            int
+	used             int64
+	draining, closed bool
+	retryDisk        time.Time
+	workers          chan struct{}
+	requests         chan struct{}
+	diskReads        chan struct{}
+	wg               sync.WaitGroup
+	stats            Stats
+}
+
+func Open(c Config, p *auth.Policy) (*Node, error) {
+	if p == nil || c.MaxJobs <= c.BackgroundJobs || c.BackgroundJobs < 1 || c.BackgroundWorkers < 1 || c.BackgroundWorkers > c.BackgroundJobs || c.WorkBytes <= c.BackgroundBytes || c.BackgroundBytes < 1 || c.MaxRequests < 1 || c.MaxWaiters < 1 || c.WorkTimeout <= 0 {
+		return nil, cg.Invalid
+	}
+	d, err := openDisk(c.Directory, c.DiskBytes)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Node{cfg: c, transportPolicy: p, policy: p, disk: d, owned: d, ctx: ctx, cancel: cancel, jobs: make(map[block]*flight), workers: make(chan struct{}, c.BackgroundWorkers), requests: make(chan struct{}, c.MaxRequests), diskReads: make(chan struct{}, c.MaxRequests)}, nil
+}
+func (n *Node) Active() int  { n.mu.Lock(); defer n.mu.Unlock(); return len(n.jobs) }
+func (n *Node) Stats() Stats { n.mu.Lock(); defer n.mu.Unlock(); return n.stats }
+func (n *Node) Drain()       { n.mu.Lock(); n.draining = true; n.mu.Unlock() }
+
+// WaitDrained runs after Drain closes admission under mu. All child work
+// and response flushes hold references until their own completion.
+func (n *Node) WaitDrained() { n.Drain(); n.wg.Wait() }
+func (n *Node) Close() error {
+	n.mu.Lock()
+	n.closed = true
+	n.cancel()
+	n.mu.Unlock()
+	n.wg.Wait()
+	return n.owned.lock.Unlock()
+}
+func failure(err error) cg.Status {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return cg.Deadline
+	case errors.Is(err, context.Canceled):
+		return cg.Canceled
+	}
+	var s cg.Status
+	if errors.As(err, &s) {
+		return s
+	}
+	return cg.SourceError
+}
+func answer(s cg.Status) cg.Reply { return cg.Reply{Status: s} }
+
+// A local filesystem read may outlive an RPC deadline. Keep the disk slot
+// and shutdown reference until the syscall actually finishes.
+func (n *Node) lookup(ctx context.Context, b block) ([]byte, cg.Status) {
+	select {
+	case n.diskReads <- struct{}{}:
+	default:
+		return nil, cg.Busy
+	}
+	done := make(chan cg.Reply, 1)
+	n.wg.Add(1)
+	go func() {
+		defer n.wg.Done()
+		data, status := n.disk.read(b)
+		<-n.diskReads
+		done <- cg.Reply{Status: status, Bytes: data}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, failure(ctx.Err())
+	case <-n.ctx.Done():
+		return nil, cg.Canceled
+	case result := <-done:
+		return result.Bytes, result.Status
+	}
+}
+
+func (n *Node) Handle(ctx context.Context, peer auth.Peer, r cg.Request) cg.Reply {
+	if err := n.policy.Authorize(peer, r); err != nil {
+		return answer(failure(err))
+	}
+	n.mu.Lock()
+	if n.closed || n.draining {
+		n.mu.Unlock()
+		return answer(cg.StaleRoute)
+	}
+	n.wg.Add(1)
+	n.mu.Unlock()
+	defer n.wg.Done()
+	select {
+	case n.requests <- struct{}{}:
+		defer func() { <-n.requests }()
+	default:
+		return answer(cg.Busy)
+	}
+	deadline := time.Now().Add(n.cfg.WorkTimeout)
+	if r.Deadline.Before(deadline) {
+		deadline = r.Deadline
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return answer(failure(err))
+	}
+	b := block{r.GroupID, r.Key}
+	data, st := n.lookup(ctx, b)
+	if err := ctx.Err(); err != nil {
+		return answer(failure(err))
+	}
+	if st == cg.Canceled || st == cg.Deadline || st == cg.Busy {
+		return answer(st)
+	}
+	if st == cg.Corrupt {
+		n.mu.Lock()
+		n.stats.Corrupt++
+		n.mu.Unlock()
+	}
+	if st == cg.Data {
+		if err := ctx.Err(); err != nil {
+			return answer(failure(err))
+		}
+		if err := n.policy.Authorize(peer, r); err != nil {
+			return answer(failure(err))
+		}
+		if r.Operation == cg.SubmitLoad {
+			return answer(cg.Resident)
+		}
+		if r.Operation == cg.ReadCached {
+			n.mu.Lock()
+			n.stats.CachedHits++
+			n.stats.CachedBytes += uint64(r.Range.Length)
+			n.mu.Unlock()
+		}
+		return portion(data, r.Range)
+	}
+	if r.Operation == cg.ReadCached {
+		if st == cg.Miss {
+			n.mu.Lock()
+			n.stats.CachedMisses++
+			n.mu.Unlock()
+		}
+		return answer(st)
+	}
+	// A non-readable cache disk must not suppress an authorized source read.
+	if st == cg.Unavailable && r.Operation == cg.SubmitLoad {
+		return answer(cg.Busy)
+	}
+	n.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		n.mu.Unlock()
+		return answer(failure(err))
+	}
+	if n.closed || n.draining {
+		n.mu.Unlock()
+		return answer(cg.StaleRoute)
+	}
+	j := n.jobs[b]
+	if j != nil {
+		if j.ctx.Err() != nil || (r.Operation == cg.ReadThrough && j.waiters >= n.cfg.MaxWaiters) {
+			n.mu.Unlock()
+			return answer(cg.Busy)
+		}
+		n.stats.Merged++
+	} else {
+		limit, count := n.cfg.WorkBytes, n.cfg.MaxJobs
+		if r.Operation == cg.SubmitLoad {
+			if int64(headerLen)+int64(b.key.BlockLength) > n.cfg.DiskBytes || time.Now().Before(n.retryDisk) {
+				n.mu.Unlock()
+				return answer(cg.Busy)
+			}
+			limit, count = n.cfg.BackgroundBytes, n.cfg.BackgroundJobs
+		}
+		size := int64(b.key.BlockLength)
+		if n.count >= count || size > limit-n.used {
+			n.mu.Unlock()
+			return answer(cg.Busy)
+		}
+		deadline := time.Now().Add(n.cfg.WorkTimeout)
+		if r.Operation == cg.ReadThrough && r.Deadline.Before(deadline) {
+			deadline = r.Deadline
+		}
+		work, stop := context.WithDeadline(n.ctx, deadline)
+		sourceReq := r
+		sourceReq.Deadline = deadline
+		j = &flight{ctx: work, cancel: stop, ready: make(chan struct{})}
+		n.jobs[b] = j
+		n.used += size
+		n.count++
+		n.wg.Add(1)
+		go n.fill(b, j, peer, sourceReq)
+	}
+	if r.Operation == cg.SubmitLoad {
+		j.background = true
+		n.mu.Unlock()
+		return answer(cg.Accepted)
+	}
+	j.waiters++
+	n.mu.Unlock()
+	defer func() {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		j.waiters--
+		if j.waiters == 0 {
+			if !j.background && j.status == "" {
+				j.cancel()
+			}
+			if j.finished {
+				n.release(b)
+			}
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		return answer(failure(ctx.Err()))
+	case <-n.ctx.Done():
+		return answer(cg.Canceled)
+	case <-j.ready:
+	}
+	if err := ctx.Err(); err != nil {
+		return answer(failure(err))
+	}
+	if err := n.policy.Authorize(peer, r); err != nil {
+		return answer(failure(err))
+	}
+	if j.status != cg.Data {
+		return answer(j.status)
+	}
+	return portion(j.data, r.Range)
+}
+func portion(data []byte, r cg.BlockRange) cg.Reply {
+	// Detach the reply so a slow network writer cannot pin the whole flight.
+	return cg.Reply{Status: cg.Data, Bytes: bytes.Clone(data[r.Offset : r.Offset+r.Length])}
+}
+func (n *Node) release(b block) { n.count--; n.used -= int64(b.key.BlockLength) }
+
+func (n *Node) fill(b block, j *flight, peer auth.Peer, r cg.Request) {
+	defer n.wg.Done()
+	bg := r.Operation == cg.SubmitLoad
+	if bg {
+		select {
+		case n.workers <- struct{}{}:
+			defer func() { <-n.workers }()
+		case <-j.ctx.Done():
+		}
+	}
+	var data []byte
+	var st cg.Status
+	var meter auth.SourceRead
+	write := false
+	if err := j.ctx.Err(); err != nil {
+		st = failure(err)
+	} else if err := n.policy.Authorize(peer, r); err != nil {
+		st = failure(err)
+	} else {
+		data, st = n.disk.read(b)
+		if st != cg.Data {
+			var err error
+			data, err = n.policy.ReadBlockForPeer(j.ctx, peer, r, &meter)
+			switch {
+			case err != nil:
+				st = failure(err)
+			case uint64(len(data)) != uint64(b.key.BlockLength):
+				st = cg.Corrupt
+			default:
+				st = cg.Data
+				write = true
+			}
+		}
+	}
+	if j.ctx.Err() != nil {
+		st = failure(j.ctx.Err())
+	}
+	if st != cg.Data {
+		data = nil
+	}
+	n.mu.Lock()
+	m := &n.stats.Through
+	if bg {
+		m = &n.stats.Load
+	}
+	m.Gets += meter.Gets
+	m.Bytes += meter.Bytes
+	skipDisk := time.Now().Before(n.retryDisk)
+	j.data = data
+	j.status = st
+	close(j.ready)
+	n.mu.Unlock()
+	var writeErr error
+	if write && st == cg.Data && !skipDisk {
+		writeErr = n.disk.publish(b, data)
+	}
+	n.mu.Lock()
+	if st != cg.Data {
+		n.stats.LoadFailed++
+	}
+	if write && st == cg.Data {
+		if writeErr != nil || skipDisk {
+			n.stats.PublishFailed++
+		} else {
+			n.stats.Published++
+		}
+		if errors.Is(writeErr, syscall.ENOSPC) {
+			n.retryDisk = time.Now().Add(time.Second)
+		}
+	}
+	delete(n.jobs, b)
+	j.finished = true
+	j.cancel()
+	if j.waiters == 0 {
+		n.release(b)
+	}
+	n.mu.Unlock()
+}

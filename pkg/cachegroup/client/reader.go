@@ -1,0 +1,202 @@
+/*
+ * JuiceFS, Copyright 2022 Juicedata, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Package client implements the foreground read path for one remote-cache mount.
+package client
+
+import (
+	"context"
+	"errors"
+	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
+	"io"
+	"time"
+)
+
+type Topology interface {
+	Current() *cg.RingView
+	Refresh(context.Context) error
+}
+type RPC interface {
+	Call(context.Context, cg.RoutingMember, cg.Request) cg.Reply
+}
+type Direct interface {
+	ReadDirect(context.Context, cg.Request) ([]byte, error)
+}
+type Submitter interface{ TrySubmit(cg.BlockKey) bool }
+
+type Reader struct {
+	Group            string
+	Layout           cg.VolumeLayout
+	Topology         Topology
+	RPC              RPC
+	Direct           Direct
+	Loads            Submitter
+	Timeout, Attempt time.Duration
+}
+
+// ReadMapping fills dst from an already authorized, resolved file extent.
+// Partial results carry their exact byte count and the first terminal error.
+func (r *Reader) ReadMapping(ctx context.Context, m cg.SliceMapping, off uint32, dst []byte) (int, error) {
+	if r.Timeout <= 0 || r.Attempt <= 0 || r.Attempt >= r.Timeout || r.Topology == nil || r.RPC == nil || r.Group == "" || uint64(len(dst)) > 1<<32-1 {
+		return 0, cg.Invalid
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.Timeout)
+	defer cancel()
+	for n := 0; n < len(dst); {
+		if err := ctx.Err(); err != nil {
+			return n, err
+		}
+		k, span, err := m.Next(r.Layout, off, uint32(len(dst)-n))
+		if err != nil {
+			return n, err
+		}
+		if span.Length == 0 {
+			return n, io.EOF
+		}
+		part := dst[n : n+int(span.Length)]
+		if k.SliceID == 0 {
+			clear(part)
+		} else {
+			data, err := r.read(ctx, k, span)
+			if err != nil {
+				return n, err
+			}
+			copy(part, data)
+		}
+		off += span.Length
+		n += int(span.Length)
+		if n == len(dst) {
+			return n, nil
+		}
+	}
+	return 0, nil
+}
+func (r *Reader) route(k cg.BlockKey, failed *cg.RoutingMember) (cg.RoutingMember, uint64, bool) {
+	v := r.Topology.Current()
+	if v == nil || v.GroupID() != r.Group {
+		return cg.RoutingMember{}, 0, false
+	}
+	if failed != nil {
+		m, ok := v.Reselect(k, *failed)
+		return m, v.Revision(), ok
+	}
+	m, ok := v.Owner(k)
+	return m, v.Revision(), ok
+}
+func (r *Reader) attempt(ctx context.Context, m cg.RoutingMember, q cg.Request) ([]byte, cg.Status) {
+	deadline, _ := ctx.Deadline()
+	c, stop := context.WithTimeout(ctx, min(r.Attempt, time.Until(deadline)/2))
+	defer stop()
+	q.Deadline, _ = c.Deadline()
+	data, st := q.Result(r.RPC.Call(c, m, q))
+	if st == cg.Deadline && ctx.Err() == nil {
+		return nil, cg.Unavailable
+	}
+	return data, st
+}
+func (r *Reader) read(ctx context.Context, k cg.BlockKey, span cg.BlockRange) ([]byte, error) {
+	deadline, _ := ctx.Deadline()
+	m, rev, ok := r.route(k, nil)
+	q := cg.Request{Major: cg.ProtocolMajor, Operation: cg.ReadCached, GroupID: r.Group, Key: k, Range: span, Deadline: deadline, SeenRevision: rev}
+	st := cg.Miss
+	if ok {
+		var data []byte
+		data, st = r.attempt(ctx, m, q)
+		if st == cg.Data {
+			return data, nil
+		}
+		if cg.AfterCacheRead(st, r.Direct != nil, false) == cg.ReselectNode {
+			c, stop := context.WithTimeout(ctx, min(r.Attempt, time.Until(deadline)/2))
+			err := r.Topology.Refresh(c)
+			stop()
+			if errors.Is(err, cg.Denied) {
+				return nil, cg.Denied
+			}
+			// A transient refresh failure leaves Current at the last valid ring.
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if monitor, ok := r.RPC.(interface{ Reselect() }); ok {
+				monitor.Reselect()
+			}
+			m, q.SeenRevision, ok = r.route(k, &m)
+			if ok {
+				data, st = r.attempt(ctx, m, q)
+				if st == cg.Data {
+					return data, nil
+				}
+				// Only a responsive cache miss or corrupt block can use this node as backup.
+				ok = st == cg.Miss || st == cg.Corrupt
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	action := cg.AfterCacheRead(st, r.Direct != nil, true)
+	if action == cg.ReadSource {
+		// Keep the original deadline on q for ReadThrough.
+		directCtx := ctx
+		req := q
+		if ok {
+			var stop context.CancelFunc
+			directCtx, stop = context.WithTimeout(ctx, min(r.Attempt, time.Until(deadline)/2))
+			defer stop()
+			req.Deadline, _ = directCtx.Deadline()
+		}
+		data, err := r.Direct.ReadDirect(directCtx, req)
+		if err == nil {
+			if _, status := q.Result(cg.Reply{Status: cg.Data, Bytes: data}); status != cg.Data {
+				return nil, status
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if r.Loads != nil {
+				r.Loads.TrySubmit(k)
+			}
+			return data, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// Only the direct attempt timed out. A parent timeout is terminal.
+		if directCtx.Err() == context.DeadlineExceeded &&
+			(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, cg.Deadline)) {
+			err = cg.Unavailable
+		}
+		var sourceStatus cg.Status
+		if !errors.As(err, &sourceStatus) || cg.AfterSourceRead(sourceStatus) != cg.UseReadThrough {
+			return nil, err
+		}
+		action = cg.UseReadThrough
+	}
+	if action != cg.UseReadThrough {
+		return nil, st
+	}
+	if !ok {
+		return nil, cg.Unavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	q.Operation = cg.ReadThrough
+	data, status := q.Result(r.RPC.Call(ctx, m, q))
+	if status != cg.Data {
+		return nil, status
+	}
+	return data, nil
+}

@@ -1,0 +1,20 @@
+# Binaries and build outputs
+bin/
+dist/
+*.exe
+*.test
+*.out
+*.so
+
+# Local configs, credentials and caches
+*.local.json
+*.key
+*.crt
+*.pem
+.cache/
+.tmp/
+
+# OS / editor artifacts
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,62 @@
+apiVersion: v1
+kind: Service
+metadata: {name: t10-mds, namespace: ${NAMESPACE}}
+spec:
+  selector: {app: t10-mds}
+  ports: [{name: control, port: 9443, targetPort: 9443}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: t10-mds, namespace: ${NAMESPACE}}
+spec:
+  replicas: 1
+  # The successor cannot listen until the current MDS stops renewing.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 0, maxUnavailable: 1}
+  selector: {matchLabels: {app: t10-mds}}
+  template:
+    metadata: {labels: {app: t10-mds}}
+    spec:
+      automountServiceAccountToken: false
+      imagePullSecrets: [{name: ${PULL_SECRET}}]
+      containers:
+        - name: mds
+          image: ${CACHE_IMAGE}
+          command: [juicefs, cache-group-serve, mds, /run/group/config.json]
+          readinessProbe: {tcpSocket: {port: 9443}}
+          volumeMounts: [{name: identity, mountPath: /run/group, readOnly: true}]
+      volumes: [{name: identity, secret: {secretName: t10-mds, defaultMode: 256}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: t10-node, namespace: ${NAMESPACE}}
+spec:
+  selector: {app: t10-node}
+  ports: [{name: data, port: 9444, targetPort: 9444}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: t10-node, namespace: ${NAMESPACE}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: t10-node}}
+  template:
+    metadata: {labels: {app: t10-node}}
+    spec:
+      automountServiceAccountToken: false
+      imagePullSecrets: [{name: ${PULL_SECRET}}]
+      nodeSelector: {kubernetes.io/hostname: ${CACHE_NODE}}
+      tolerations: [{key: dedicated, operator: Equal, value: cache, effect: NoSchedule}]
+      containers:
+        - name: node
+          image: ${CACHE_IMAGE}
+          command: [juicefs, cache-group-serve, node, /run/group/config.json]
+          readinessProbe: {tcpSocket: {port: 9444}}
+          volumeMounts:
+            - {name: identity, mountPath: /run/group, readOnly: true}
+            - {name: disk, mountPath: /cache}
+      volumes:
+        - {name: identity, secret: {secretName: t10-node, defaultMode: 256}}
+        - {name: disk, persistentVolumeClaim: {claimName: ${CACHE_DISK_PVC}}}
