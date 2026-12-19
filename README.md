@@ -17,6 +17,31 @@
 - **Bounded Failure Ladder & Source Budgets**: Foreground reads enforce strict deadlines with at most one topology refresh/reselection and one backup `ReadThrough`; explicit permission denials fail closed immediately. Separate concurrency and rate-limit pools isolate `direct`, `through`, and `load` origin traffic with Prometheus metrics.
 - **Safe Cache Storage & Graceful Lifecycle**: Single-flight fill coalescing avoids duplicate origin fetches for concurrent cold reads; blocks are published atomically via temp-file rename and verified before serving. Nodes support persisted drain markers (`f.Sync` + atomic rename) and controlled `status` / `ready` / `drain` / `reset` lifecycle transitions via a local Unix socket.
 
+## Project Structure
+
+```text
+.
+├── assets/
+│   └── architecture.png      # Architecture diagram
+├── cmd/
+│   ├── jcellar-mds/          # Metadata & topology service CLI
+│   ├── jcellar-node/         # Cache worker CLI
+│   └── jcellar-ctl/          # Local lifecycle admin CLI
+├── pkg/
+│   ├── adapter/juicefs/      # Minimal JuiceFS Format & block-key compatibility layer
+│   ├── compress/             # Block codecs (none, zstd, lz4)
+│   └── cachegroup/           # Core remote cache group implementation
+│       ├── block.go / protocol.go / ring.go / snapshot.go / topology.go
+│       ├── auth/             # mTLS SPIFFE identity, grants, OSS source & budgets
+│       ├── client/           # Foreground reader, failover ladder & async load queue
+│       ├── mds/              # Membership state machine, Redis Lua & TiKV transactions
+│       ├── node/             # Worker service, single-flight fills, disk cache & RPC
+│       └── runtime/          # Config loading, HA forwarding, lifecycle & metrics
+├── deploy/csi/cache-group/   # Reference Kubernetes manifest template
+├── LICENSE                   # Apache-2.0
+└── go.mod
+```
+
 ## Deployment & Usage
 
 ### Prerequisites
@@ -121,25 +146,6 @@ go test -count=1 ./...
 ```
 
 Live Redis and PD/TiKV integration tests are skipped automatically when those external services are not available.
-
-## Repository Layout
-
-```text
-.
-├── assets/
-│   └── architecture.png    # Architecture diagram
-├── cmd/
-│   ├── jcellar-mds/        # Metadata & topology service CLI
-│   ├── jcellar-node/       # Cache worker CLI
-│   └── jcellar-ctl/        # Local lifecycle admin CLI
-├── pkg/
-│   ├── adapter/juicefs/    # Minimal JuiceFS Format & block-key compatibility layer
-│   ├── cachegroup/         # Protocol, ring, topology, auth, client, mds, node, runtime
-│   └── compress/           # Block codecs (none, zstd, lz4)
-├── deploy/csi/cache-group/ # Reference Kubernetes manifest template
-├── LICENSE                 # Apache-2.0
-└── go.mod
-```
 
 ## Roadmap
 
