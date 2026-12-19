@@ -4,42 +4,9 @@
 
 ## Architecture
 
-```mermaid
-flowchart TB
-    subgraph Compute["Compute Cluster (Ephemeral / Diskless Nodes)"]
-        T["Training / POSIX Clients<br/>(JuiceFS CSI / FUSE Mount)"]
-        K["LLM Inference Clients (Roadmap)<br/>(LMCache / Direct KV SDK)"]
-    end
+![jcellar Architecture](assets/architecture.png)
 
-    subgraph Control["Control Plane (Not on Data Path)"]
-        MDS["jcellar-mds<br/>(Single or 3-Replica HA)"]
-        DB[("Redis (Single) / TiKV (HA Quorum)")]
-        MDS <-->|"Conditional Txn / Term Fencing"| DB
-    end
-
-    subgraph CachePool["Independent SSD Cache Pool"]
-        N1["jcellar-node 1<br/>(Local SSD Cache)"]
-        N2["jcellar-node 2<br/>(Local SSD Cache)"]
-        NN["jcellar-node N<br/>(Local SSD Cache)"]
-    end
-
-    subgraph Storage["External Metadata & Origin"]
-        FM[("JuiceFS File Metadata<br/>(Redis / TiKV)")]
-        OSS[("Object Storage<br/>(Alibaba Cloud OSS)")]
-    end
-
-    T -.->|"1. Path / Slice Mapping"| FM
-    T -.->|"2. Subscribe Topology Snapshot"| MDS
-    K -.->|"2. Subscribe Topology Snapshot"| MDS
-    N1 & N2 & NN -.->|"Register / Renew / Drain"| MDS
-
-    T -->|"3. ReadCached (mTLS)<br/>Local Consistent-Hash Ring"| N1 & N2 & NN
-    T -->|"4. Direct Read on Miss + Async SubmitLoad"| OSS
-    N1 & N2 & NN -->|"Background Fill / Backup ReadThrough"| OSS
-    K -.->|"Bypass File Metadata (Planned)<br/>BatchGet / BatchPut"| N1 & N2 & NN
-```
-
-> **Note:** Solid lines represent data requests; dashed lines represent control, metadata, or planned KV cache paths. Currently implemented code serves the read-only block cache core (`jcellar-mds`, `jcellar-node`, `jcellar-ctl`, and the Go client/runtime packages).
+> **Note:** Solid green arrows represent the current data path, solid blue represents the planned KV cache path, and dashed gray represents control/metadata traffic. `jcellar-node` workers never access JuiceFS file metadata; they only share the immutable JuiceFS chunk format (`format.json`, `chunks/` keys, and `zstd`/`lz4` codecs) via `pkg/adapter/juicefs`.
 
 ## Design Highlights
 
@@ -159,6 +126,8 @@ Live Redis and PD/TiKV integration tests are skipped automatically when those ex
 
 ```text
 .
+├── assets/
+│   └── architecture.png    # Architecture diagram
 ├── cmd/
 │   ├── jcellar-mds/        # Metadata & topology service CLI
 │   ├── jcellar-node/       # Cache worker CLI
