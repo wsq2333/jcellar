@@ -26,6 +26,7 @@ import (
 	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/auth"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/node"
+	"github.com/wsq2333/jcellar/pkg/cachegroup/rpc"
 )
 
 type countListener struct {
@@ -130,4 +131,57 @@ func TestNodeRPCOverTLS(t *testing.T) {
 	}
 	server.Revoke()
 	call(a, cg.ReadCached, cg.Denied, "")
+}
+
+func TestNodeServeBinaryOverTLS(t *testing.T) {
+	server, a, b := auth.NodeRPCPolicies(t)
+	n, err := node.Open(node.Config{
+		Directory: t.TempDir(), DiskBytes: 4096, WorkBytes: 64, BackgroundBytes: 32,
+		MaxJobs: 4, BackgroundJobs: 2, BackgroundWorkers: 1, MaxWaiters: 4, MaxRequests: 8,
+		WorkTimeout: 3 * time.Second,
+	}, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- n.ServeBinary(ctx, l, rpc.ServerConfig{MaxConns: 32, MaxInFlight: 16}) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+
+	poolB, err := rpc.NewMuxPool(b, rpc.MuxPoolConfig{ConnsPerNode: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer poolB.Close()
+	poolA, err := rpc.NewMuxPool(a, rpc.MuxPoolConfig{ConnsPerNode: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer poolA.Close()
+
+	m := cg.RoutingMember{NodeID: "node-A", Address: l.Addr().String(), Generation: 1}
+	r := cg.Request{
+		Major: cg.ProtocolMajor, Operation: cg.ReadCached, GroupID: "g",
+		Key:      cg.BlockKey{VolumeUUID: [16]byte{1}, SliceID: 11, BlockLength: 2},
+		Range:    cg.BlockRange{Offset: 1, Length: 1},
+		Deadline: time.Now().Add(5 * time.Second),
+	}
+	if rep := poolB.Call(ctx, m, r); rep.Status != cg.Miss {
+		t.Fatalf("expected Miss, got %s", rep.Status)
+	}
+	r.Operation = cg.ReadThrough
+	if rep := poolA.Call(ctx, m, r); rep.Status != cg.Denied {
+		t.Fatalf("expected Denied for unauthorized peer, got %s", rep.Status)
+	}
 }

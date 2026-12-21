@@ -1,0 +1,228 @@
+/*
+ * Copyright 2026 jcellar contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package rpc
+
+import (
+	"context"
+	"net"
+	"sync"
+	"time"
+)
+
+type outFrame struct {
+	header  FrameHeader
+	payload []byte
+	done    chan error // optional; closed after conn.Write finishes (I13 safety)
+}
+
+// priorityWriter drains 3 FIFO queues (2=control/exists, 1=reads, 0=writes)
+// over a single net.Conn so small probes are never starved by bulk transfers.
+type priorityWriter struct {
+	conn         net.Conn
+	writeTimeout time.Duration
+	maxQueue     int
+
+	mu     sync.Mutex
+	queues [3][]outFrame
+	queued int
+	closed bool
+	err    error
+	notify chan struct{}
+	done   chan struct{}
+}
+
+func newPriorityWriter(conn net.Conn, writeTimeout time.Duration, maxQueue int) *priorityWriter {
+	if writeTimeout <= 0 {
+		writeTimeout = 30 * time.Second
+	}
+	if maxQueue <= 0 {
+		maxQueue = 1024
+	}
+	w := &priorityWriter{
+		conn:         conn,
+		writeTimeout: writeTimeout,
+		maxQueue:     maxQueue,
+		notify:       make(chan struct{}, 1),
+		done:         make(chan struct{}),
+	}
+	go w.loop()
+	return w
+}
+
+func (w *priorityWriter) enqueue(f outFrame, wait bool) bool {
+	prio := f.header.Op.priority(f.header.Flags)
+	w.mu.Lock()
+	if w.closed || (!wait && w.queued >= w.maxQueue) {
+		w.mu.Unlock()
+		return false
+	}
+	w.queues[prio] = append(w.queues[prio], f)
+	w.queued++
+	w.mu.Unlock()
+	select {
+	case w.notify <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (w *priorityWriter) pop() (outFrame, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for prio := 2; prio >= 0; prio-- {
+		q := w.queues[prio]
+		if len(q) == 0 {
+			continue
+		}
+		f := q[0]
+		q[0] = outFrame{}
+		if len(q) == 1 {
+			w.queues[prio] = q[:0]
+		} else {
+			w.queues[prio] = q[1:]
+		}
+		w.queued--
+		return f, true
+	}
+	return outFrame{}, false
+}
+
+func (w *priorityWriter) loop() {
+	defer close(w.done)
+	var hdr [HeaderSize]byte
+	for {
+		f, ok := w.pop()
+		if !ok {
+			w.mu.Lock()
+			closed := w.closed
+			w.mu.Unlock()
+			if closed {
+				return
+			}
+			<-w.notify
+			continue
+		}
+		f.header.BodyLen = uint32(len(f.payload))
+		f.header.Encode(&hdr)
+		if w.writeTimeout > 0 {
+			_ = w.conn.SetWriteDeadline(time.Now().Add(w.writeTimeout))
+		}
+		err := writeFull(w.conn, hdr[:])
+		if err == nil && len(f.payload) > 0 {
+			err = writeFull(w.conn, f.payload)
+		}
+		if f.done != nil {
+			f.done <- err
+			close(f.done)
+		}
+		if err != nil {
+			w.fail(err)
+			return
+		}
+	}
+}
+
+func (w *priorityWriter) sendFrame(ctx context.Context, h FrameHeader, payload []byte) error {
+	done := make(chan error, 1)
+	if !w.enqueue(outFrame{header: h, payload: payload, done: done}, true) {
+		return net.ErrClosed
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-w.done:
+		return w.lastErr()
+	}
+}
+
+func (w *priorityWriter) sendBestEffort(h FrameHeader, payload []byte) {
+	w.enqueue(outFrame{header: h, payload: payload}, false)
+}
+
+func (w *priorityWriter) sendChunked(ctx context.Context, h FrameHeader, body []byte) error {
+	if len(body) == 0 {
+		h.Flags |= FlagEndStream
+		h.BodyLen = 0
+		return w.sendFrame(ctx, h, nil)
+	}
+	// Chunk payloads to MaxFramePayload so large blocks interleave cleanly with small streams.
+	for off := 0; off < len(body); off += MaxFramePayload {
+		end := off + MaxFramePayload
+		chunkFlags := h.Flags &^ FlagEndStream
+		if end >= len(body) {
+			end = len(body)
+			chunkFlags |= h.Flags & FlagEndStream
+		}
+		ch := h
+		ch.Flags = chunkFlags
+		if err := w.sendFrame(ctx, ch, body[off:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *priorityWriter) fail(err error) {
+	w.mu.Lock()
+	if !w.closed {
+		w.closed = true
+		w.err = err
+		for prio := range w.queues {
+			for _, f := range w.queues[prio] {
+				if f.done != nil {
+					f.done <- err
+					close(f.done)
+				}
+			}
+			w.queues[prio] = nil
+		}
+		w.queued = 0
+	}
+	w.mu.Unlock()
+	_ = w.conn.Close()
+	select {
+	case w.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (w *priorityWriter) close() {
+	w.fail(net.ErrClosed)
+	<-w.done
+}
+
+func (w *priorityWriter) lastErr() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.err != nil {
+		return w.err
+	}
+	return net.ErrClosed
+}
+
+func writeFull(c net.Conn, b []byte) error {
+	for len(b) > 0 {
+		n, err := c.Write(b)
+		if err != nil {
+			return err
+		}
+		b = b[n:]
+	}
+	return nil
+}
