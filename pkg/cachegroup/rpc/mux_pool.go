@@ -131,13 +131,15 @@ func (c *muxConn) fail(st cg.Status) {
 		ps.hasResp = true
 		close(ps.done)
 	}
-	c.writer.close()
+	// Evict immediately so a blocked writer.close() never keeps a dead conn pooled.
 	c.pool.evictConn(c)
+	c.writer.close()
 }
 
 func (c *muxConn) readLoop() {
 	defer close(c.done)
 	var hdrBuf [HeaderSize]byte
+	scratch := make([]byte, MaxFramePayload) // reused per-conn to eliminate per-chunk allocs
 	for {
 		if c.pool.cfg.IdleTimeout > 0 {
 			_ = c.conn.SetReadDeadline(time.Now().Add(c.pool.cfg.IdleTimeout))
@@ -154,7 +156,7 @@ func (c *muxConn) readLoop() {
 
 		var payload []byte
 		if hdr.BodyLen > 0 {
-			payload = make([]byte, hdr.BodyLen)
+			payload = scratch[:hdr.BodyLen]
 			if _, err := io.ReadFull(c.conn, payload); err != nil {
 				c.fail(classifyReadErr(err))
 				return
@@ -190,7 +192,9 @@ func (c *muxConn) readLoop() {
 					ps.hasResp = true
 					close(ps.done)
 					c.mu.Unlock()
-					continue
+					// Drop the connection on framing/length corruption (I11-a).
+					c.fail(cg.Unavailable)
+					return
 				}
 				copy(ps.dst[ps.pos:], payload)
 				ps.pos += len(payload)
@@ -202,7 +206,8 @@ func (c *muxConn) readLoop() {
 					ps.hasResp = true
 					close(ps.done)
 					c.mu.Unlock()
-					continue
+					c.fail(cg.Unavailable)
+					return
 				}
 				ps.buf = append(ps.buf, payload...)
 			}

@@ -24,9 +24,11 @@ import (
 )
 
 type outFrame struct {
-	header  FrameHeader
-	payload []byte
-	done    chan error // optional; closed after conn.Write finishes (I13 safety)
+	header   FrameHeader
+	payload  []byte
+	owned    *BufRef    // optional pooled copy so caller buffers stay safe after ctx.Done() (I13)
+	canceled bool       // protected by priorityWriter.mu; skipped if canceled before write
+	done     chan error // optional; closed after conn.Write finishes
 }
 
 // priorityWriter drains 3 FIFO queues (2=control/exists, 1=reads, 0=writes)
@@ -37,7 +39,8 @@ type priorityWriter struct {
 	maxQueue     int
 
 	mu     sync.Mutex
-	queues [3][]outFrame
+	queues [3][]*outFrame
+	heads  [3]int
 	queued int
 	closed bool
 	err    error
@@ -63,7 +66,7 @@ func newPriorityWriter(conn net.Conn, writeTimeout time.Duration, maxQueue int) 
 	return w
 }
 
-func (w *priorityWriter) enqueue(f outFrame, wait bool) bool {
+func (w *priorityWriter) enqueue(f *outFrame, wait bool) bool {
 	prio := f.header.Op.priority(f.header.Flags)
 	w.mu.Lock()
 	if w.closed || (!wait && w.queued >= w.maxQueue) {
@@ -80,25 +83,45 @@ func (w *priorityWriter) enqueue(f outFrame, wait bool) bool {
 	return true
 }
 
-func (w *priorityWriter) pop() (outFrame, bool) {
+func (w *priorityWriter) pop() (*outFrame, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for prio := 2; prio >= 0; prio-- {
 		q := w.queues[prio]
-		if len(q) == 0 {
-			continue
+		h := w.heads[prio]
+		for h < len(q) {
+			f := q[h]
+			q[h] = nil
+			h++
+			w.queued--
+			if f.canceled {
+				if f.owned != nil {
+					f.owned.Release()
+				}
+				continue
+			}
+			// Compact queue head periodically to prevent unbounded backing-array retention.
+			if h == len(q) {
+				w.queues[prio] = q[:0]
+				w.heads[prio] = 0
+			} else if h >= 64 && h*2 >= len(q) {
+				n := copy(q, q[h:])
+				for i := n; i < len(q); i++ {
+					q[i] = nil
+				}
+				w.queues[prio] = q[:n]
+				w.heads[prio] = 0
+			} else {
+				w.heads[prio] = h
+			}
+			return f, true
 		}
-		f := q[0]
-		q[0] = outFrame{}
-		if len(q) == 1 {
+		if h == len(q) && len(q) > 0 {
 			w.queues[prio] = q[:0]
-		} else {
-			w.queues[prio] = q[1:]
+			w.heads[prio] = 0
 		}
-		w.queued--
-		return f, true
 	}
-	return outFrame{}, false
+	return nil, false
 }
 
 func (w *priorityWriter) loop() {
@@ -125,6 +148,9 @@ func (w *priorityWriter) loop() {
 		if err == nil && len(f.payload) > 0 {
 			err = writeFull(w.conn, f.payload)
 		}
+		if f.owned != nil {
+			f.owned.Release()
+		}
 		if f.done != nil {
 			f.done <- err
 			close(f.done)
@@ -137,14 +163,31 @@ func (w *priorityWriter) loop() {
 }
 
 func (w *priorityWriter) sendFrame(ctx context.Context, h FrameHeader, payload []byte) error {
+	var owned *BufRef
+	wirePayload := payload
+	if len(payload) > 0 {
+		// Copy into a pooled buffer owned by the writer so callers may safely
+		// reuse/overwrite payload immediately after ctx.Done() (strict I13).
+		owned = AcquireBuf(len(payload))
+		copy(owned.Bytes, payload)
+		wirePayload = owned.Bytes
+	}
 	done := make(chan error, 1)
-	if !w.enqueue(outFrame{header: h, payload: payload, done: done}, true) {
+	f := &outFrame{header: h, payload: wirePayload, owned: owned, done: done}
+	if !w.enqueue(f, true) {
+		if owned != nil {
+			owned.Release()
+		}
 		return net.ErrClosed
 	}
 	select {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
+		// Prevent queued-but-unsent chunks from overtaking FlagReset.
+		w.mu.Lock()
+		f.canceled = true
+		w.mu.Unlock()
 		return ctx.Err()
 	case <-w.done:
 		return w.lastErr()
@@ -152,7 +195,7 @@ func (w *priorityWriter) sendFrame(ctx context.Context, h FrameHeader, payload [
 }
 
 func (w *priorityWriter) sendBestEffort(h FrameHeader, payload []byte) {
-	w.enqueue(outFrame{header: h, payload: payload}, false)
+	w.enqueue(&outFrame{header: h, payload: payload}, false)
 }
 
 func (w *priorityWriter) sendChunked(ctx context.Context, h FrameHeader, body []byte) error {
@@ -184,13 +227,21 @@ func (w *priorityWriter) fail(err error) {
 		w.closed = true
 		w.err = err
 		for prio := range w.queues {
-			for _, f := range w.queues[prio] {
+			for i := w.heads[prio]; i < len(w.queues[prio]); i++ {
+				f := w.queues[prio][i]
+				if f == nil {
+					continue
+				}
+				if f.owned != nil {
+					f.owned.Release()
+				}
 				if f.done != nil {
 					f.done <- err
 					close(f.done)
 				}
 			}
 			w.queues[prio] = nil
+			w.heads[prio] = 0
 		}
 		w.queued = 0
 	}

@@ -34,6 +34,8 @@ type ServerConfig struct {
 	MaxConns          int           // TCP connections accepted simultaneously (default 4096)
 	MaxInFlight       int           // Global active request handlers (default 512)
 	MaxStreamsPerConn int           // Concurrent streams allowed per connection (default 256)
+	MaxPartialBytes   int           // Total buffered bytes across incomplete streams per conn (default 32 MiB)
+	StreamIdleTimeout time.Duration // Expiry for incomplete partial streams (default 30s)
 	HandshakeTimeout  time.Duration // mTLS handshake deadline (default 10s)
 	WriteTimeout      time.Duration // Per-frame write deadline (default 30s)
 	IdleTimeout       time.Duration // Per-connection idle read deadline (default 120s)
@@ -48,6 +50,12 @@ func (c ServerConfig) withDefaults() ServerConfig {
 	}
 	if c.MaxStreamsPerConn <= 0 {
 		c.MaxStreamsPerConn = 256
+	}
+	if c.MaxPartialBytes <= 0 {
+		c.MaxPartialBytes = 32 << 20
+	}
+	if c.StreamIdleTimeout <= 0 {
+		c.StreamIdleTimeout = 30 * time.Second
 	}
 	if c.HandshakeTimeout <= 0 {
 		c.HandshakeTimeout = 10 * time.Second
@@ -110,6 +118,7 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 type serverStream struct {
 	op       Op
 	deadline int64
+	lastSeen time.Time
 	buf      []byte
 	cancel   context.CancelFunc
 }
@@ -132,11 +141,23 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	}()
 
 	var (
-		mu      sync.Mutex
-		partial = make(map[uint64]*serverStream)
-		active  = make(map[uint64]context.CancelFunc)
-		hWG     sync.WaitGroup
+		mu           sync.Mutex
+		partial      = make(map[uint64]*serverStream)
+		partialBytes int
+		active       = make(map[uint64]context.CancelFunc)
+		hWG          sync.WaitGroup
 	)
+	sweepPartial := func(now time.Time) {
+		for id, ps := range partial {
+			if now.Sub(ps.lastSeen) > s.cfg.StreamIdleTimeout {
+				partialBytes -= len(ps.buf)
+				delete(partial, id)
+				if ps.cancel != nil {
+					ps.cancel()
+				}
+			}
+		}
+	}
 	defer func() {
 		mu.Lock()
 		for _, c := range active {
@@ -147,6 +168,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	}()
 
 	var hdrBuf [HeaderSize]byte
+	scratch := make([]byte, MaxFramePayload) // reused per-conn to avoid per-frame allocs
 	for {
 		if s.cfg.IdleTimeout > 0 {
 			_ = secure.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
@@ -162,7 +184,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 
 		var payload []byte
 		if hdr.BodyLen > 0 {
-			payload = make([]byte, hdr.BodyLen)
+			payload = scratch[:hdr.BodyLen]
 			if _, err := io.ReadFull(secure, payload); err != nil {
 				return
 			}
@@ -185,9 +207,12 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 			return
 		}
 
+		now := time.Now()
 		if hdr.Flags&FlagReset != 0 {
 			mu.Lock()
+			sweepPartial(now)
 			if ps, ok := partial[hdr.StreamID]; ok {
+				partialBytes -= len(ps.buf)
 				delete(partial, hdr.StreamID)
 				if ps.cancel != nil {
 					ps.cancel()
@@ -201,8 +226,22 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 		}
 
 		mu.Lock()
+		sweepPartial(now)
 		ps := partial[hdr.StreamID]
 		if ps == nil {
+			if !IsKnownRequestOp(hdr.Op) {
+				mu.Unlock()
+				if hdr.Flags&FlagEndStream == 0 {
+					return
+				}
+				writer.sendBestEffort(FrameHeader{
+					Op:       hdr.Op,
+					Flags:    FlagEndStream,
+					Status:   WireUnsupported,
+					StreamID: hdr.StreamID,
+				}, nil)
+				continue
+			}
 			if _, dup := active[hdr.StreamID]; dup {
 				mu.Unlock()
 				return
@@ -217,24 +256,28 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 				}, nil)
 				continue
 			}
-			ps = &serverStream{op: hdr.Op, deadline: hdr.DeadlineUnixMs}
+			ps = &serverStream{op: hdr.Op, deadline: hdr.DeadlineUnixMs, lastSeen: now}
 			partial[hdr.StreamID] = ps
 		} else if ps.op != hdr.Op {
 			mu.Unlock()
 			return
 		}
-		if len(ps.buf)+len(payload) > MaxMessageBytes {
+		if len(ps.buf)+len(payload) > MaxMessageBytes || partialBytes+len(payload) > s.cfg.MaxPartialBytes {
+			partialBytes -= len(ps.buf)
 			delete(partial, hdr.StreamID)
 			mu.Unlock()
 			return
 		}
 		if len(payload) > 0 {
 			ps.buf = append(ps.buf, payload...)
+			partialBytes += len(payload)
 		}
+		ps.lastSeen = now
 		if hdr.Flags&FlagEndStream == 0 {
 			mu.Unlock()
 			continue
 		}
+		partialBytes -= len(ps.buf)
 		delete(partial, hdr.StreamID)
 
 		// Non-blocking acquire decouples connection count from handler concurrency (I11-d).

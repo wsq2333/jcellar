@@ -190,6 +190,18 @@ func (op Op) ToPOSIX() (cg.Operation, bool) {
 	}
 }
 
+// IsKnownRequestOp reports whether op is a recognized client request opcode.
+func IsKnownRequestOp(op Op) bool {
+	switch op {
+	case OpReadCached, OpReadThrough, OpSubmitLoad,
+		OpKVExists, OpKVBatchExists, OpKVGet, OpKVBatchGet,
+		OpKVPut, OpKVBatchPut, OpKVRepair:
+		return true
+	default:
+		return false
+	}
+}
+
 // Priority classifies frames for the multiplexed connection writer.
 // Higher numeric value is drained first to protect small probes from bulk data.
 func (op Op) priority(flags uint16) int {
