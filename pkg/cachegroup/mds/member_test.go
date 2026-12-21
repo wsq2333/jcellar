@@ -90,3 +90,31 @@ func TestMemberAddress(t *testing.T) {
 		}
 	}
 }
+
+func TestMemberFaultDomainCompat(t *testing.T) {
+	rec, err := transition(cg.MemberRecord{}, Mutation{
+		NodeID:      "node-a",
+		Address:     "10.0.0.1:8080",
+		FaultDomain: "az-a",
+		Weight:      4,
+		Generation:  1,
+		Operation:   Register,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.FaultDomain != "az-a" || rec.Weight != 4 {
+		t.Fatalf("unexpected record: %+v", rec)
+	}
+	raw := "1\n1700000000000\n" + memberPayload(rec)
+	got, err := decodeMember(raw, "node-a")
+	if err != nil || got.FaultDomain != "az-a" || got.Weight != 4 {
+		t.Fatalf("round-trip failed: err=%v got=%+v", err, got)
+	}
+	// Legacy v1 JSON without fault_domain continues to decode cleanly.
+	legacy := "1\n1700000000000\n" + `{"NodeID":"node-a","Address":"10.0.0.1:8080","Weight":1,"Generation":1,"State":"Ready","RenewSeq":1}`
+	old, err := decodeMember(legacy, "node-a")
+	if err != nil || old.FaultDomain != "" || old.State != cg.Ready {
+		t.Fatalf("legacy decode failed: err=%v got=%+v", err, old)
+	}
+}

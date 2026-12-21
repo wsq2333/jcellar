@@ -31,6 +31,7 @@ type RoutingMember struct {
 	NodeID, Address string
 	Weight          uint32
 	Generation      uint64
+	FaultDomain     string `json:"fault_domain,omitempty"`
 }
 
 var hostLabel = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)

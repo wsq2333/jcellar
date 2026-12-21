@@ -55,6 +55,7 @@ type Mutation struct {
 	Operation                    Operation
 	Generation, ExpectedRevision uint64
 	Address                      string
+	FaultDomain                  string
 	Weight                       uint32
 	Deadline                     time.Time
 }
@@ -102,7 +103,7 @@ func transition(old cg.MemberRecord, m Mutation, observedSeq uint64) (cg.MemberR
 		if !cg.ValidNodeAddress(m.Address) || m.Weight == 0 {
 			return old, cg.Invalid
 		}
-		member := cg.RoutingMember{NodeID: m.NodeID, Address: m.Address, Weight: m.Weight, Generation: m.Generation}
+		member := cg.RoutingMember{NodeID: m.NodeID, Address: m.Address, Weight: m.Weight, Generation: m.Generation, FaultDomain: m.FaultDomain}
 		if m.Generation > old.Generation {
 			return cg.MemberRecord{RoutingMember: member, State: cg.Joining}, nil
 		}

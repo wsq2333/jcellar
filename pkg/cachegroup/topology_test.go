@@ -71,7 +71,7 @@ func (s *scriptedSource) Watch(ctx context.Context, g string, min uint64) (Topol
 }
 
 func topologyFixture(rev uint64) TopologySnapshot {
-	return TopologySnapshot{ProtocolMajor, "g", rev, RingSpecV1, []RoutingMember{{"A", fmt.Sprintf("a%d", rev), 1, rev}, {"B", fmt.Sprintf("b%d", rev), 1, rev}}}
+	return TopologySnapshot{ProtocolMajor, "g", rev, RingSpecV1, []RoutingMember{{NodeID: "A", Address: fmt.Sprintf("a%d", rev), Weight: 1, Generation: rev}, {NodeID: "B", Address: fmt.Sprintf("b%d", rev), Weight: 1, Generation: rev}}}
 }
 
 func startFixture(t *testing.T, first TopologySnapshot) (*TopologySubscriber, *scriptedSource) {

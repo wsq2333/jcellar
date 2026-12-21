@@ -25,8 +25,13 @@ import (
 	"sort"
 )
 
-// RingSpecV1 identifies the coordinate encoding, point count and lookup rules.
-const RingSpecV1 = "jfs-cache-ring-v1"
+// RingSpecV1 identifies the legacy v1 coordinate encoding and lookup rules.
+// RingSpecV2 extends routing with unified POSIX/KV keys and fault-domain-aware
+// multi-owner placement while keeping v1 virtual-point hashing deterministic.
+const (
+	RingSpecV1 = "jfs-cache-ring-v1"
+	RingSpecV2 = "jcellar-ring-v2"
+)
 
 const (
 	pointsPerWeight = 128
@@ -72,7 +77,7 @@ func BuildRing(view SnapshotView) (*RingView, Status) {
 	if snapshot.Revision == 0 {
 		return nil, Invalid
 	}
-	if snapshot.RingSpec != RingSpecV1 {
+	if snapshot.RingSpec != RingSpecV1 && snapshot.RingSpec != RingSpecV2 {
 		return nil, Unsupported
 	}
 	var total uint64
@@ -108,6 +113,75 @@ func (r *RingView) Owner(key BlockKey) (RoutingMember, bool) {
 	}
 	index := r.pointAt(blockCoordinate(key))
 	return r.view.snapshot.Members[r.points[index].memberIndex], true
+}
+
+// Owners returns up to n distinct members clockwise from key's coordinate.
+// Pass 1 prefers distinct FaultDomains (nodes with empty FaultDomain act as
+// their own unique domain "node:<id>"). If fewer than n distinct domains exist,
+// Pass 2 fills remaining slots with distinct NodeIDs.
+// For NsPOSIX with n=1, Owners matches Owner(key) identically.
+func (r *RingView) Owners(key CanonicalKey, n int) ([]RoutingMember, Status) {
+	if n <= 0 {
+		return nil, Invalid
+	}
+	in, st := key.HashInput()
+	if st != OK {
+		return nil, st
+	}
+	if len(r.points) == 0 {
+		return nil, OK
+	}
+	limit := min(n, len(r.view.snapshot.Members))
+	out := make([]RoutingMember, 0, limit)
+	if limit == 1 {
+		idx := r.pointAt(coordinate(in))
+		return append(out, r.view.snapshot.Members[r.points[idx].memberIndex]), OK
+	}
+
+	start := r.pointAt(coordinate(in))
+	seenNodes := make(map[string]struct{}, limit)
+	seenDomains := make(map[string]struct{}, limit)
+
+	domainOf := func(m RoutingMember) string {
+		if m.FaultDomain != "" {
+			return "fd:" + m.FaultDomain
+		}
+		return "node:" + m.NodeID
+	}
+
+	// Pass 1: pick at most one member per fault domain.
+	for off := range len(r.points) {
+		m := r.view.snapshot.Members[r.points[(start+off)%len(r.points)].memberIndex]
+		dom := domainOf(m)
+		if _, dup := seenDomains[dom]; dup {
+			continue
+		}
+		seenDomains[dom] = struct{}{}
+		seenNodes[m.NodeID] = struct{}{}
+		out = append(out, m)
+		if len(out) == limit {
+			return out, OK
+		}
+	}
+
+	// Pass 2: fill remaining slots from distinct NodeIDs across shared domains.
+	for off := range len(r.points) {
+		m := r.view.snapshot.Members[r.points[(start+off)%len(r.points)].memberIndex]
+		if _, dup := seenNodes[m.NodeID]; dup {
+			continue
+		}
+		seenNodes[m.NodeID] = struct{}{}
+		out = append(out, m)
+		if len(out) == limit {
+			break
+		}
+	}
+	return out, OK
+}
+
+// KVOwners routes all replicas/shards of a logical KV block from its StripeKey.
+func (r *RingView) KVOwners(key KVKey, replicas int) ([]RoutingMember, Status) {
+	return r.Owners(NewKVKey(key.StripeKey()), replicas)
 }
 
 // Reselect prefers the latest owner, skipping every point of the failed

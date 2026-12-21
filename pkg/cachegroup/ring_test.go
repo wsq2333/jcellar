@@ -281,3 +281,99 @@ func TestReselectInstance(t *testing.T) {
 		}
 	}
 }
+
+func testRingV2(t testing.TB, revision uint64, members ...RoutingMember) *RingView {
+	t.Helper()
+	ring, status := BuildRing(ringSnapshot(t, revision, RingSpecV2, members...))
+	if status != OK {
+		t.Fatalf("build v2 ring: %s", status)
+	}
+	return ring
+}
+
+func TestRingV2OwnersFaultDomainAndWeights(t *testing.T) {
+	a1 := RoutingMember{NodeID: "a1", Address: "a1:8000", Weight: 1, Generation: 1, FaultDomain: "az-a"}
+	a2 := RoutingMember{NodeID: "a2", Address: "a2:8000", Weight: 1, Generation: 1, FaultDomain: "az-a"}
+	b1 := RoutingMember{NodeID: "b1", Address: "b1:8000", Weight: 1, Generation: 1, FaultDomain: "az-b"}
+	b2 := RoutingMember{NodeID: "b2", Address: "b2:8000", Weight: 1, Generation: 1, FaultDomain: "az-b"}
+
+	pool := PoolIDFromName("inference")
+	sig := ModelSpec{ModelName: "m", WeightVersion: "1", DType: "bf16", TPLayout: "tp1", PPLayout: "pp1", KVBlockTokens: 16}.Signature()
+	makeKV := func(i int) KVKey {
+		return KVKey{PoolID: pool, ModelSig: sig, ChunkHash: ChainChunkHash([16]byte{}, []uint32{uint32(i)})}
+	}
+
+	// Reordered snapshot produces identical owners and never puts 2 replicas in the same AZ.
+	rForward := testRingV2(t, 1, a1, a2, b1, b2)
+	rReverse := testRingV2(t, 2, b2, b1, a2, a1)
+	for i := range ringSampleSize {
+		k := makeKV(i)
+		o1, st1 := rForward.KVOwners(k, 2)
+		o2, st2 := rReverse.KVOwners(k, 2)
+		if st1 != OK || st2 != OK || len(o1) != 2 || !slices.Equal(o1, o2) {
+			t.Fatalf("sample %d mismatch: st1=%s st2=%s o1=%+v o2=%+v", i, st1, st2, o1, o2)
+		}
+		if o1[0].NodeID == o1[1].NodeID || o1[0].FaultDomain == o1[1].FaultDomain {
+			t.Fatalf("sample %d violated fault-domain separation: %+v", i, o1)
+		}
+		// Replica ShardIndex=1 must route identically to ShardIndex=0.
+		oShard1, stShard := rForward.KVOwners(k.WithShard(1, KVFlagParity), 2)
+		if stShard != OK || !slices.Equal(oShard1, o1) {
+			t.Fatalf("sample %d shard mismatch: %+v vs %+v", i, oShard1, o1)
+		}
+	}
+
+	// Single fault domain degrades gracefully to distinct NodeIDs.
+	singleFD := testRingV2(t, 1, b1, b2)
+	for i := range 256 {
+		o, st := singleFD.KVOwners(makeKV(i), 2)
+		if st != OK || len(o) != 2 || o[0].NodeID == o[1].NodeID {
+			t.Fatalf("single-domain fallback failed at %d: st=%s o=%+v", i, st, o)
+		}
+	}
+
+	// Requesting more replicas than cluster size caps cleanly at len(members).
+	o, st := singleFD.KVOwners(makeKV(0), 5)
+	if st != OK || len(o) != 2 {
+		t.Fatalf("expected cap at 2, got st=%s len=%d", st, len(o))
+	}
+
+	// Invalid n or empty group.
+	if _, st := rForward.KVOwners(makeKV(0), 0); st != Invalid {
+		t.Fatalf("expected Invalid for n=0, got %s", st)
+	}
+	if o, st := testRingV2(t, 1).KVOwners(makeKV(0), 2); st != OK || len(o) != 0 {
+		t.Fatalf("expected empty owners for empty group, got st=%s len=%d", st, len(o))
+	}
+
+	// POSIX Owners(..., 1) matches legacy Owner(...) exactly.
+	pk := sampleKey(17)
+	want, ok := rForward.Owner(pk)
+	got, st := rForward.Owners(NewPOSIXKey(pk), 1)
+	if !ok || st != OK || len(got) != 1 || got[0] != want {
+		t.Fatalf("POSIX Owners(1) mismatch: ok=%v st=%s got=%+v want=%+v", ok, st, got, want)
+	}
+
+	// FaultDomain change does not alter primary owner placement (only metadata).
+	noFD := testRingV2(t, 1,
+		RoutingMember{NodeID: "a1", Address: "a1:8000", Weight: 1, Generation: 1},
+		RoutingMember{NodeID: "b1", Address: "b1:8000", Weight: 4, Generation: 1},
+	)
+	withFD := testRingV2(t, 2,
+		RoutingMember{NodeID: "a1", Address: "a1:8000", Weight: 1, Generation: 1, FaultDomain: "az-a"},
+		RoutingMember{NodeID: "b1", Address: "b1:8000", Weight: 4, Generation: 1, FaultDomain: "az-b"},
+	)
+	counts := make(map[string]int)
+	for i := range ringSampleSize {
+		o0, _ := noFD.KVOwners(makeKV(i), 1)
+		o1, _ := withFD.KVOwners(makeKV(i), 1)
+		if o0[0].NodeID != o1[0].NodeID {
+			t.Fatalf("FaultDomain changed primary owner at %d: %s vs %s", i, o0[0].NodeID, o1[0].NodeID)
+		}
+		counts[o1[0].NodeID]++
+	}
+	ratio := float64(counts["b1"]) / float64(counts["a1"])
+	if ratio < 3.0 || ratio > 5.0 {
+		t.Fatalf("unexpected weight ratio for 4:1: counts=%v ratio=%.2f", counts, ratio)
+	}
+}

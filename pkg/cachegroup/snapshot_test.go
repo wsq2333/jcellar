@@ -23,8 +23,8 @@ import (
 )
 
 func TestSnapshotVectors(t *testing.T) {
-	a := RoutingMember{"A", "a:80", 1, 1}
-	b := RoutingMember{"B", "b:80", 2, 3}
+	a := RoutingMember{NodeID: "A", Address: "a:80", Weight: 1, Generation: 1}
+	b := RoutingMember{NodeID: "B", Address: "b:80", Weight: 2, Generation: 3}
 	s := TopologySnapshot{1, "g", 7, "test-v1", []RoutingMember{b, a}}
 	v, status := (SnapshotView{}).Update(s, "g", "test-v1")
 	if status != OK || !slices.Equal(v.Snapshot().Members, []RoutingMember{a, b}) {
@@ -44,7 +44,8 @@ func TestSnapshotVectors(t *testing.T) {
 	}{
 		{"reordered", 7, []RoutingMember{a, b}, OK, 7},
 		{"old", 6, []RoutingMember{a}, OK, 7},
-		{"changed weight", 7, []RoutingMember{a, {"B", "b:80", 1, 3}}, SnapshotConflict, 7},
+		{"changed weight", 7, []RoutingMember{a, {NodeID: "B", Address: "b:80", Weight: 1, Generation: 3}}, SnapshotConflict, 7},
+		{"changed fault domain", 7, []RoutingMember{a, {NodeID: "B", Address: "b:80", Weight: 2, Generation: 3, FaultDomain: "az-b"}}, SnapshotConflict, 7},
 		{"new full view", 9, []RoutingMember{a}, OK, 9},
 		{"empty group", 8, nil, OK, 8},
 		{"duplicate", 8, []RoutingMember{a, a}, Invalid, 7},
@@ -74,7 +75,7 @@ func TestSnapshotVectors(t *testing.T) {
 }
 
 func TestRoutingProjection(t *testing.T) {
-	r := MemberRecord{RoutingMember: RoutingMember{"A", "a:80", 1, 1}, State: Ready}
+	r := MemberRecord{RoutingMember: RoutingMember{NodeID: "A", Address: "a:80", Weight: 1, Generation: 1}, State: Ready}
 	for _, state := range []MemberState{Ready, Ready, Draining, Removed, Joining} {
 		r.State = state
 		r.RenewSeq++
