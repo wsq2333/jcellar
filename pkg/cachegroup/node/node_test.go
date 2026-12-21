@@ -543,6 +543,78 @@ func TestMultiDiskStripeAndFailover(t *testing.T) {
 	}
 }
 
+func TestMultiDiskSubmitLoadPerDiskLimit(t *testing.T) {
+	n, s := fixture(t)
+	md, err := openDisks([]string{t.TempDir(), t.TempDir()}, 2*(blockDiskSize(4)-1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Total capacity exceeds blockDiskSize(4), but each individual disk cannot hold it.
+	origOwned := n.owned
+	n.disk = md
+	n.owned = md
+	n.cfg.DiskBytes = 2 * (blockDiskSize(4) - 1)
+	defer func() {
+		n.owned = origOwned
+		_ = md.close()
+	}()
+	check(t, handle(n, request(cg.SubmitLoad, 1)), cg.Busy, "")
+	if len(s.calls) != 0 {
+		t.Fatalf("expected zero source calls when block exceeds per-disk limit, got %d", len(s.calls))
+	}
+}
+
+func TestMakeSpaceIOErrMarksUnhealthy(t *testing.T) {
+	limit := blockDiskSize(4)
+	d, err := openDisk(t.TempDir(), limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.close()
+	a := block{"g", request(cg.SubmitLoad, 1).Key}
+	b := block{"g", request(cg.SubmitLoad, 2).Key}
+	if err = d.publish(a, []byte("abcd")); err != nil {
+		t.Fatal(err)
+	}
+	d.removeFile = func(string) error { return syscall.EROFS }
+	if err = d.publish(b, []byte("efgh")); !errors.Is(err, syscall.EROFS) {
+		t.Fatalf("expected EROFS from makeSpace, got %v", err)
+	}
+	if !d.unhealthy.Load() {
+		t.Fatal("expected disk to be marked unhealthy after EROFS during eviction")
+	}
+}
+
+func TestPublishRenameFailurePreservesExistingIndex(t *testing.T) {
+	d, err := openDisk(t.TempDir(), 4*blockDiskSize(4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.close()
+	b := block{"g", request(cg.SubmitLoad, 1).Key}
+	id := b.id()
+	size := blockDiskSize(4)
+
+	// Simulate a concurrent publication winning the slot right before Rename fails.
+	d.renameFile = func(_, _ string) error {
+		d.insert(id, size)
+		return syscall.EIO
+	}
+	if err = d.publish(b, []byte("abcd")); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("expected EIO from rename, got %v", err)
+	}
+	d.mu.Lock()
+	_, indexed := d.entries[id]
+	used := d.used
+	d.mu.Unlock()
+	if !indexed || used != size {
+		t.Fatalf("failed Rename dropped concurrent index entry: indexed=%v used=%d want=%d", indexed, used, size)
+	}
+	if !d.unhealthy.Load() {
+		t.Fatal("expected disk to be marked unhealthy after EIO during rename")
+	}
+}
+
 func TestEOFBeforeReply(t *testing.T) {
 	tr := &http.Transport{DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
 		client, server := net.Pipe()

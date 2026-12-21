@@ -254,7 +254,11 @@ func (n *Node) Handle(ctx context.Context, peer auth.Peer, r cg.Request) cg.Repl
 	} else {
 		limit, count := n.cfg.WorkBytes, n.cfg.MaxJobs
 		if r.Operation == cg.SubmitLoad {
-			if blockDiskSize(b.key.BlockLength) > n.cfg.DiskBytes || time.Now().Before(n.retryDisk) {
+			diskLimit := n.cfg.DiskBytes
+			if n.owned != nil {
+				diskLimit = n.owned.perDiskLimit()
+			}
+			if blockDiskSize(b.key.BlockLength) > diskLimit || time.Now().Before(n.retryDisk) {
 				n.mu.Unlock()
 				return answer(cg.Busy)
 			}

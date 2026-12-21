@@ -118,6 +118,8 @@ type disk struct {
 	lock       *flock.Flock
 	limit      int64
 	unhealthy  atomic.Bool
+	removeFile func(string) error // defaults to os.Remove; overridden in fault-injection tests
+	renameFile func(string, string) error
 	shardLocks [numShards]sync.Mutex // serializes per-key namespace changes without blocking unrelated keys
 	mu         sync.Mutex            // protects index, LRU, and used bytes
 	used       int64
@@ -144,11 +146,13 @@ func openDisk(root string, limit int64) (*disk, error) {
 		return nil, cg.Busy
 	}
 	d := &disk{
-		root:    root,
-		tmpDir:  tmpDir,
-		lock:    lock,
-		limit:   limit,
-		entries: make(map[string]*list.Element),
+		root:       root,
+		tmpDir:     tmpDir,
+		lock:       lock,
+		limit:      limit,
+		removeFile: os.Remove,
+		renameFile: os.Rename,
+		entries:    make(map[string]*list.Element),
 	}
 	if err = d.recover(); err != nil {
 		_ = lock.Unlock()
@@ -224,8 +228,9 @@ func (d *disk) remove(id string, expected *list.Element) error {
 	if current == nil || current != expected {
 		return nil
 	}
-	err := os.Remove(d.dataPath(id))
+	err := d.removeFile(d.dataPath(id))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		d.markIfIOErr(err)
 		return err
 	}
 	d.mu.Lock()
@@ -275,6 +280,10 @@ func (d *disk) read(b block) ([]byte, cg.Status) {
 }
 
 func (d *disk) readRange(b block, r cg.BlockRange) ([]byte, cg.Status) {
+	return d.readRangeByID(b.id(), b, r)
+}
+
+func (d *disk) readRangeByID(id string, b block, r cg.BlockRange) ([]byte, cg.Status) {
 	if d.unhealthy.Load() {
 		return nil, cg.Unavailable
 	}
@@ -282,7 +291,6 @@ func (d *disk) readRange(b block, r cg.BlockRange) ([]byte, cg.Status) {
 	if blockLen == 0 || r.Length == 0 || int(r.Offset) >= blockLen || int(r.Length) > blockLen-int(r.Offset) {
 		return nil, cg.Invalid
 	}
-	id := b.id()
 	d.mu.Lock()
 	e := d.entries[id]
 	if e != nil {
@@ -411,13 +419,16 @@ func (d *disk) evictCorrupt(id string, e *list.Element) {
 }
 
 func (d *disk) publish(b block, data []byte) error {
+	return d.publishByID(b.id(), b, data)
+}
+
+func (d *disk) publishByID(id string, b block, data []byte) error {
 	if d.unhealthy.Load() {
 		return cg.Unavailable
 	}
 	if uint64(len(data)) != uint64(b.key.BlockLength) {
 		return cg.Corrupt
 	}
-	id := b.id()
 	size := blockDiskSize(b.key.BlockLength)
 	if size > d.limit {
 		return cg.Busy
@@ -475,21 +486,22 @@ func (d *disk) publish(b block, data []byte) error {
 		return err
 	}
 	sl.Lock()
-	d.mu.Lock()
-	existing := d.entries[id]
-	if existing != nil {
-		d.lru.Remove(existing)
-		d.used -= existing.Value.(entry).size
-		delete(d.entries, id)
-	}
-	d.mu.Unlock()
-	err = os.Rename(tmp.Name(), target)
+	err = d.renameFile(tmp.Name(), target)
 	if err != nil {
 		sl.Unlock()
 		d.markIfIOErr(err)
 		return err
 	}
-	d.insert(id, size)
+	// Replace any concurrent publication's index entry only after Rename succeeds,
+	// so a failed Rename never leaves an orphaned file or leaks d.used.
+	d.mu.Lock()
+	if existing := d.entries[id]; existing != nil {
+		d.lru.Remove(existing)
+		d.used -= existing.Value.(entry).size
+	}
+	d.entries[id] = d.lru.PushBack(entry{id, size})
+	d.used += size
+	d.mu.Unlock()
 	sl.Unlock()
 	return nil
 }
@@ -501,7 +513,8 @@ func (d *disk) close() error {
 // multiDisk stripes blocks across one or more independent NVMe directories.
 // If a disk encounters EIO/EROFS, it is skipped while healthy disks keep serving.
 type multiDisk struct {
-	disks []*disk
+	disks   []*disk
+	perDisk int64
 }
 
 func openDisks(roots []string, totalLimit int64) (*multiDisk, error) {
@@ -523,15 +536,23 @@ func openDisks(roots []string, totalLimit int64) (*multiDisk, error) {
 		}
 		disks = append(disks, d)
 	}
-	return &multiDisk{disks: disks}, nil
+	return &multiDisk{disks: disks, perDisk: perDisk}, nil
+}
+
+func (m *multiDisk) perDiskLimit() int64 {
+	return m.perDisk
 }
 
 func (m *multiDisk) pick(b block) *disk {
+	return m.pickByID(b.id())
+}
+
+func (m *multiDisk) pickByID(id string) *disk {
 	if len(m.disks) == 1 {
 		return m.disks[0]
 	}
 	h := fnv.New64a()
-	_, _ = h.Write([]byte(b.id()))
+	_, _ = h.Write([]byte(id))
 	idx := int(h.Sum64() % uint64(len(m.disks)))
 	for i := 0; i < len(m.disks); i++ {
 		d := m.disks[(idx+i)%len(m.disks)]
@@ -543,15 +564,18 @@ func (m *multiDisk) pick(b block) *disk {
 }
 
 func (m *multiDisk) read(b block) ([]byte, cg.Status) {
-	return m.pick(b).read(b)
+	id := b.id()
+	return m.pickByID(id).readRangeByID(id, b, cg.BlockRange{Offset: 0, Length: b.key.BlockLength})
 }
 
 func (m *multiDisk) readRange(b block, r cg.BlockRange) ([]byte, cg.Status) {
-	return m.pick(b).readRange(b, r)
+	id := b.id()
+	return m.pickByID(id).readRangeByID(id, b, r)
 }
 
 func (m *multiDisk) publish(b block, data []byte) error {
-	return m.pick(b).publish(b, data)
+	id := b.id()
+	return m.pickByID(id).publishByID(id, b, data)
 }
 
 func (m *multiDisk) close() error {
