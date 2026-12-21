@@ -23,7 +23,7 @@ spec:
       containers:
         - name: mds
           image: ${CACHE_IMAGE}
-          command: [juicefs, cache-group-serve, mds, /run/group/config.json]
+          command: [jcellar-mds, /run/group/config.json]
           readinessProbe: {tcpSocket: {port: 9443}}
           volumeMounts: [{name: identity, mountPath: /run/group, readOnly: true}]
       volumes: [{name: identity, secret: {secretName: t10-mds, defaultMode: 256}}]
@@ -52,7 +52,7 @@ spec:
       containers:
         - name: node
           image: ${CACHE_IMAGE}
-          command: [juicefs, cache-group-serve, node, /run/group/config.json]
+          command: [jcellar-node, /run/group/config.json]
           readinessProbe: {tcpSocket: {port: 9444}}
           volumeMounts:
             - {name: identity, mountPath: /run/group, readOnly: true}
