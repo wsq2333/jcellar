@@ -231,7 +231,7 @@ func TestDiskFullDoesNotHoldRead(t *testing.T) {
 }
 func TestDiskRecoveryAndEviction(t *testing.T) {
 	root := t.TempDir()
-	limit := int64(headerLen + 4)
+	limit := blockDiskSize(4)
 	d, err := openDisk(root, limit)
 	if err != nil {
 		t.Fatal(err)
@@ -248,7 +248,7 @@ func TestDiskRecoveryAndEviction(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := d.entries[a.id()]
-	fd, err := os.Open(filepath.Join(d.root, a.id()))
+	fd, err := os.Open(d.dataPath(a.id()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,36 +262,42 @@ func TestDiskRecoveryAndEviction(t *testing.T) {
 	if err = d.publish(a, []byte("abcd")); err != nil {
 		t.Fatal(err)
 	}
-	if err = d.remove(a.id(), old); err != nil {
+	sl := &d.shardLocks[shardIndex(a.id())]
+	sl.Lock()
+	err = d.remove(a.id(), old)
+	sl.Unlock()
+	if err != nil {
 		t.Fatal(err)
 	}
 	buf := make([]byte, 4)
 	if _, err = fd.ReadAt(buf, int64(headerLen)); err != nil || string(buf) != "abcd" {
 		t.Fatal(buf, err)
 	}
-	if err = os.WriteFile(filepath.Join(d.root, ".fill-aborted"), []byte("half"), 0600); err != nil {
+	aborted := filepath.Join(d.tmpDir, ".fill-aborted")
+	if err = os.WriteFile(aborted, []byte("half"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err = d.lock.Unlock(); err != nil {
+	if err = d.close(); err != nil {
 		t.Fatal(err)
 	}
 	d, err = openDisk(root, limit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.lock.Unlock()
-	if _, err = os.Stat(filepath.Join(d.root, ".fill-aborted")); !os.IsNotExist(err) {
+	defer d.close()
+	if _, err = os.Stat(aborted); !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
 	if v, st := d.read(a); st != cg.Data || string(v) != "abcd" {
 		t.Fatal(v, st)
 	}
-	file := filepath.Join(d.root, a.id())
+	file := d.dataPath(a.id())
 	raw, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw[len(raw)-1] ^= 1
+	// Flip a payload byte (not just the trailer) to confirm CRC32C detection.
+	raw[headerLen] ^= 1
 	if err = os.WriteFile(file, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -406,13 +412,13 @@ func TestRepairIndexedCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.lock.Unlock()
+	defer d.close()
 	b := block{"g", request(cg.SubmitLoad, 1).Key}
 	if err = d.publish(b, []byte("abcd")); err != nil {
 		t.Fatal(err)
 	}
 	// The entry is still indexed, as after a temporary failure to unlink it.
-	if err = os.WriteFile(filepath.Join(d.root, b.id()), []byte("bad"), 0600); err != nil {
+	if err = os.WriteFile(d.dataPath(b.id()), []byte("bad"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err = d.publish(b, []byte("abcd")); err != nil {
@@ -421,6 +427,119 @@ func TestRepairIndexedCorruption(t *testing.T) {
 	data, st := d.read(b)
 	if st != cg.Data || string(data) != "abcd" {
 		t.Fatal(st, string(data))
+	}
+}
+
+func TestRangeReadSubBlockCRC(t *testing.T) {
+	const blockLen = 3 * subBlockSize
+	d, err := openDisk(t.TempDir(), 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.close()
+
+	b := block{
+		group: "g",
+		key:   cg.BlockKey{VolumeUUID: [16]byte{2}, SliceID: 1, BlockIndex: 0, BlockLength: blockLen},
+	}
+	payload := make([]byte, blockLen)
+	for i := range payload {
+		payload[i] = byte(i*17 + 3)
+	}
+	if err = d.publish(b, payload); err != nil {
+		t.Fatal(err)
+	}
+
+	// Aligned single sub-block read matches exactly.
+	got, st := d.readRange(b, cg.BlockRange{Offset: subBlockSize, Length: subBlockSize})
+	if st != cg.Data || string(got) != string(payload[subBlockSize:2*subBlockSize]) {
+		t.Fatalf("aligned read: status=%s len=%d", st, len(got))
+	}
+	// Unaligned cross-sub-block read matches exactly.
+	off, length := uint32(subBlockSize-13), uint32(256)
+	got, st = d.readRange(b, cg.BlockRange{Offset: off, Length: length})
+	if st != cg.Data || string(got) != string(payload[off:off+length]) {
+		t.Fatalf("unaligned read: status=%s len=%d", st, len(got))
+	}
+
+	// Flip a byte inside sub-block 2 (leaving sub-block 0 healthy).
+	file := d.dataPath(b.id())
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[headerLen+2*subBlockSize+5] ^= 0x40
+	if err = os.WriteFile(file, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reading only sub-block 0 must succeed without touching corrupted sub-block 2.
+	got, st = d.readRange(b, cg.BlockRange{Offset: 0, Length: 4096})
+	if st != cg.Data || string(got) != string(payload[:4096]) {
+		t.Fatalf("healthy sub-block read failed: status=%s len=%d", st, len(got))
+	}
+	// Reading sub-block 2 must detect corruption and evict the block.
+	if got, st = d.readRange(b, cg.BlockRange{Offset: 2 * subBlockSize, Length: 4096}); st != cg.Corrupt || len(got) != 0 {
+		t.Fatalf("expected Corrupt for bad sub-block, got status=%s len=%d", st, len(got))
+	}
+	if _, st = d.readRange(b, cg.BlockRange{Offset: 0, Length: 4096}); st != cg.Miss {
+		t.Fatalf("expected Miss after eviction, got %s", st)
+	}
+}
+
+func TestMultiDiskStripeAndFailover(t *testing.T) {
+	roots := []string{t.TempDir(), t.TempDir(), t.TempDir()}
+	md, err := openDisks(roots, 30<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer md.close()
+
+	hit := make([]int, len(roots))
+	for i := uint64(0); i < 64; i++ {
+		b := block{
+			group: "g",
+			key:   cg.BlockKey{VolumeUUID: [16]byte{3}, SliceID: i + 1, BlockIndex: 0, BlockLength: 4},
+		}
+		if err = md.publish(b, []byte("data")); err != nil {
+			t.Fatal(err)
+		}
+		for idx, d := range md.disks {
+			d.mu.Lock()
+			_, ok := d.entries[b.id()]
+			d.mu.Unlock()
+			if ok {
+				hit[idx]++
+			}
+		}
+	}
+	for idx, c := range hit {
+		if c == 0 {
+			t.Fatalf("disk %d received 0 blocks (counts=%v)", idx, hit)
+		}
+	}
+
+	// Simulate an EIO failure on disk 0: blocks mapped to disk 0 fail over to a healthy disk.
+	var target block
+	for i := uint64(100); i < 500; i++ {
+		b := block{
+			group: "g",
+			key:   cg.BlockKey{VolumeUUID: [16]byte{3}, SliceID: i, BlockIndex: 0, BlockLength: 4},
+		}
+		if md.pick(b) == md.disks[0] {
+			target = b
+			break
+		}
+	}
+	md.disks[0].markIfIOErr(syscall.EIO)
+	if md.pick(target) == md.disks[0] {
+		t.Fatal("unhealthy disk was still selected")
+	}
+	if err = md.publish(target, []byte("safe")); err != nil {
+		t.Fatalf("publish after EIO failover failed: %v", err)
+	}
+	if got, st := md.readRange(target, cg.BlockRange{Offset: 0, Length: 4}); st != cg.Data || string(got) != "safe" {
+		t.Fatalf("read after EIO failover failed: status=%s data=%q", st, got)
 	}
 }
 

@@ -30,6 +30,7 @@ import (
 
 type Config struct {
 	Directory                                                           string
+	Directories                                                         []string // optional multi-NVMe root list; overrides Directory when set
 	DiskBytes, WorkBytes, BackgroundBytes                               int64
 	MaxJobs, BackgroundJobs, BackgroundWorkers, MaxWaiters, MaxRequests int
 	WorkTimeout                                                         time.Duration
@@ -47,6 +48,9 @@ type store interface {
 	read(block) ([]byte, cg.Status)
 	publish(block, []byte) error
 }
+type rangeStore interface {
+	readRange(block, cg.BlockRange) ([]byte, cg.Status)
+}
 type flight struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -62,7 +66,7 @@ type Node struct {
 	transportPolicy  *auth.Policy
 	policy           policy
 	disk             store
-	owned            *disk
+	owned            *multiDisk
 	ctx              context.Context
 	cancel           context.CancelFunc
 	mu               sync.Mutex
@@ -82,7 +86,11 @@ func Open(c Config, p *auth.Policy) (*Node, error) {
 	if p == nil || c.MaxJobs <= c.BackgroundJobs || c.BackgroundJobs < 1 || c.BackgroundWorkers < 1 || c.BackgroundWorkers > c.BackgroundJobs || c.WorkBytes <= c.BackgroundBytes || c.BackgroundBytes < 1 || c.MaxRequests < 1 || c.MaxWaiters < 1 || c.WorkTimeout <= 0 {
 		return nil, cg.Invalid
 	}
-	d, err := openDisk(c.Directory, c.DiskBytes)
+	roots := c.Directories
+	if len(roots) == 0 && c.Directory != "" {
+		roots = []string{c.Directory}
+	}
+	d, err := openDisks(roots, c.DiskBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +110,7 @@ func (n *Node) Close() error {
 	n.cancel()
 	n.mu.Unlock()
 	n.wg.Wait()
-	return n.owned.lock.Unlock()
+	return n.owned.close()
 }
 func failure(err error) cg.Status {
 	switch {
@@ -121,7 +129,7 @@ func answer(s cg.Status) cg.Reply { return cg.Reply{Status: s} }
 
 // A local filesystem read may outlive an RPC deadline. Keep the disk slot
 // and shutdown reference until the syscall actually finishes.
-func (n *Node) lookup(ctx context.Context, b block) ([]byte, cg.Status) {
+func (n *Node) lookup(ctx context.Context, b block, rng cg.BlockRange, wantRange bool) ([]byte, cg.Status) {
 	select {
 	case n.diskReads <- struct{}{}:
 	default:
@@ -131,7 +139,13 @@ func (n *Node) lookup(ctx context.Context, b block) ([]byte, cg.Status) {
 	n.wg.Add(1)
 	go func() {
 		defer n.wg.Done()
-		data, status := n.disk.read(b)
+		var data []byte
+		var status cg.Status
+		if rs, ok := n.disk.(rangeStore); wantRange && ok {
+			data, status = rs.readRange(b, rng)
+		} else {
+			data, status = n.disk.read(b)
+		}
 		<-n.diskReads
 		done <- cg.Reply{Status: status, Bytes: data}
 	}()
@@ -173,7 +187,9 @@ func (n *Node) Handle(ctx context.Context, peer auth.Peer, r cg.Request) cg.Repl
 		return answer(failure(err))
 	}
 	b := block{r.GroupID, r.Key}
-	data, st := n.lookup(ctx, b)
+	wantRange := r.Operation == cg.ReadCached || r.Operation == cg.ReadThrough
+	_, isRange := n.disk.(rangeStore)
+	data, st := n.lookup(ctx, b, r.Range, wantRange)
 	if err := ctx.Err(); err != nil {
 		return answer(failure(err))
 	}
@@ -200,6 +216,10 @@ func (n *Node) Handle(ctx context.Context, peer auth.Peer, r cg.Request) cg.Repl
 			n.stats.CachedHits++
 			n.stats.CachedBytes += uint64(r.Range.Length)
 			n.mu.Unlock()
+		}
+		if wantRange && isRange {
+			// readRange already returns a freshly owned slice of exact length r.Range.Length.
+			return cg.Reply{Status: cg.Data, Bytes: data}
 		}
 		return portion(data, r.Range)
 	}
@@ -234,7 +254,7 @@ func (n *Node) Handle(ctx context.Context, peer auth.Peer, r cg.Request) cg.Repl
 	} else {
 		limit, count := n.cfg.WorkBytes, n.cfg.MaxJobs
 		if r.Operation == cg.SubmitLoad {
-			if int64(headerLen)+int64(b.key.BlockLength) > n.cfg.DiskBytes || time.Now().Before(n.retryDisk) {
+			if blockDiskSize(b.key.BlockLength) > n.cfg.DiskBytes || time.Now().Before(n.retryDisk) {
 				n.mu.Unlock()
 				return answer(cg.Busy)
 			}
