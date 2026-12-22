@@ -20,7 +20,6 @@ package mds
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"math"
@@ -29,8 +28,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
-	kvErr "github.com/tikv/client-go/v2/error"
-	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/txnkv"
 	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 )
@@ -48,20 +45,11 @@ type TiKVLeader struct {
 	// Local monotonic deadline, independent of the takeover transaction's StartTS.
 	protectUntil atomic.Pointer[time.Time]
 }
-type storedReceipt struct {
-	Digest  [32]byte
-	Until   time.Time
-	Receipt MutationReceipt
-}
-type groupState struct {
-	Version  uint32
-	Leader   LeaderRecord
-	Revision uint64
-	Members  map[string]cg.MemberRecord
-	Receipts map[string]storedReceipt
-}
 
 func NewTiKVStore(client *txnkv.Client, cfg Config) (*TiKVStore, error) {
+	if cfg.RingSpec != "" && cfg.RingSpec != cg.RingSpecV1 {
+		return nil, cg.Unsupported
+	}
 	if client == nil || cfg.GroupID == "" || !utf8.ValidString(cfg.GroupID) {
 		return nil, cg.Invalid
 	}
@@ -70,66 +58,30 @@ func NewTiKVStore(client *txnkv.Client, cfg Config) (*TiKVStore, error) {
 			return nil, cg.Invalid
 		}
 	}
-	key := "jfs:cachegroup:v1:tikv/" + base64.RawURLEncoding.EncodeToString([]byte(cfg.GroupID))
-	return &TiKVStore{client, cfg, uuid.NewString(), []byte(key)}, nil
-}
-func (g *groupState) snapshot(group string) (cg.TopologySnapshot, error) {
-	s := cg.TopologySnapshot{GroupID: group, Major: cg.ProtocolMajor, RingSpec: cg.RingSpecV1, Revision: g.Revision}
-	if g.Version != 1 || g.Members == nil || g.Receipts == nil || g.Leader.InstanceID == "" || g.Leader.Term == 0 || g.Leader.RenewSeq == 0 || g.Leader.Since.IsZero() {
-		return s, ErrCorrupt
-	}
-	for id, m := range g.Members {
-		if id == "" || m.NodeID != id || m.Generation == 0 || m.Weight == 0 || m.Address == "" || m.LastRenewal.IsZero() {
-			return s, ErrCorrupt
-		}
-		switch m.State {
-		case cg.Ready:
-			s.Members = append(s.Members, m.RoutingMember)
-		case cg.Joining, cg.Draining, cg.Removed:
-		default:
-			return s, ErrCorrupt
-		}
-	}
-	v, st := (cg.SnapshotView{}).Update(s, group, cg.RingSpecV1)
-	if st != cg.OK {
-		return s, st
-	}
-	if _, st = cg.BuildRing(v); st != cg.OK {
-		return s, st
-	}
-	return v.Snapshot(), nil
+	return &TiKVStore{client, cfg, uuid.NewString(), singleKey(cfg.GroupID)}, nil
 }
 
 // txn runs the decision again on a write conflict. An ambiguous commit is
 // returned to the caller, who retains the original operation identity.
-func (s *TiKVStore) txn(ctx context.Context, init, write bool, f func(*groupState, time.Time) error) error {
-	for ctx.Err() == nil {
-		tx, err := s.client.Begin()
+func (s *TiKVStore) txn(ctx context.Context, write bool, f func(*groupState, time.Time) error) error {
+	kv := txnkvShardedAdapter{s.client}
+	return runTiKVTxn(ctx, kv, write, func(tx ShardedTxn, now time.Time) error {
+		if err := checkFormat(ctx, kv, tx, s.cfg, false); err != nil {
+			return err
+		}
+		raw, err := tx.Get(ctx, s.key)
+		if kv.IsNotFound(err) {
+			return ErrCorrupt
+		}
 		if err != nil {
 			return err
 		}
-		now := time.UnixMilli(oracle.ExtractPhysical(tx.StartTS())).UTC()
 		var g groupState
-		value, err := tx.Get(ctx, s.key)
-		switch {
-		case kvErr.IsErrNotFound(err):
-			if !init {
-				_ = tx.Rollback()
-				return ErrUninitialized
-			}
-			g = groupState{Version: 1, Revision: 1, Leader: LeaderRecord{InstanceID: s.instance, Term: 1, RenewSeq: 1, Since: now}, Members: map[string]cg.MemberRecord{}, Receipts: map[string]storedReceipt{}}
-		case err != nil:
-			_ = tx.Rollback()
+		if json.Unmarshal(raw, &g) != nil {
+			return ErrCorrupt
+		}
+		if _, err = g.snapshot(s.cfg.GroupID); err != nil {
 			return err
-		default:
-			if json.Unmarshal(value.Value, &g) != nil {
-				_ = tx.Rollback()
-				return ErrCorrupt
-			}
-			if _, err = g.snapshot(s.cfg.GroupID); err != nil {
-				_ = tx.Rollback()
-				return err
-			}
 		}
 		if write {
 			for id, r := range g.Receipts {
@@ -139,26 +91,17 @@ func (s *TiKVStore) txn(ctx context.Context, init, write bool, f func(*groupStat
 			}
 		}
 		if err = f(&g, now); err != nil || !write {
-			_ = tx.Rollback()
 			return err
 		}
 		data, err := json.Marshal(g)
-		if err == nil && len(data) > 4<<20 {
-			err = cg.Busy
-		}
-		if err == nil {
-			err = tx.Set(s.key, data)
-		}
 		if err != nil {
-			_ = tx.Rollback()
 			return err
 		}
-		err = tx.Commit(ctx)
-		if !kvErr.IsErrWriteConflict(err) {
-			return err
+		if len(data) > 4<<20 {
+			return cg.Busy
 		}
-	}
-	return ctx.Err()
+		return tx.Set(s.key, data)
+	})
 }
 
 type CommittedView struct {
@@ -168,7 +111,7 @@ type CommittedView struct {
 }
 
 func (s *TiKVStore) View(ctx context.Context) (v CommittedView, err error) {
-	err = s.txn(ctx, false, false, func(g *groupState, now time.Time) error {
+	err = s.txn(ctx, false, func(g *groupState, now time.Time) error {
 		v.Leader = g.Leader
 		v.Time = now
 		var e error
@@ -178,7 +121,7 @@ func (s *TiKVStore) View(ctx context.Context) (v CommittedView, err error) {
 	return
 }
 func (s *TiKVStore) Member(ctx context.Context, id string) (m cg.MemberRecord, revision uint64, err error) {
-	err = s.txn(ctx, false, false, func(g *groupState, _ time.Time) error {
+	err = s.txn(ctx, false, func(g *groupState, _ time.Time) error {
 		var ok bool
 		m, ok = g.Members[id]
 		if !ok {
@@ -193,7 +136,7 @@ func (s *TiKVStore) InstanceID() string { return s.instance }
 func (l *TiKVLeader) Term() uint64      { return l.term }
 
 func (s *TiKVStore) Snapshot(ctx context.Context) (ss cg.TopologySnapshot, err error) {
-	err = s.txn(ctx, false, false, func(g *groupState, _ time.Time) error { var e error; ss, e = g.snapshot(s.cfg.GroupID); return e })
+	err = s.txn(ctx, false, func(g *groupState, _ time.Time) error { var e error; ss, e = g.snapshot(s.cfg.GroupID); return e })
 	return
 }
 func (s *TiKVStore) leader(term uint64) *TiKVLeader {
@@ -204,23 +147,18 @@ func (s *TiKVStore) leader(term uint64) *TiKVLeader {
 }
 
 func (s *TiKVStore) Initialize(ctx context.Context) (*TiKVLeader, error) {
-	var term uint64
-	err := s.txn(ctx, true, true, func(g *groupState, _ time.Time) error {
-		if g.Leader.InstanceID != s.instance {
-			return ErrFenced
-		}
-		term = g.Leader.Term
-		return nil
-	})
+	rec, err := openGroup(ctx, txnkvShardedAdapter{s.client}, s.cfg, s.instance, nil, true)
 	if err != nil {
 		return nil, err
 	}
-	return s.leader(term), nil
+	if rec.InstanceID != s.instance {
+		return nil, ErrFenced
+	}
+	return s.leader(rec.Term), nil
 }
 func (s *TiKVStore) Recover(ctx context.Context) (*TiKVLeader, error) {
 	for {
-		var old LeaderRecord
-		err := s.txn(ctx, false, false, func(g *groupState, _ time.Time) error { old = g.Leader; return nil })
+		old, err := openGroup(ctx, txnkvShardedAdapter{s.client}, s.cfg, s.instance, nil, false)
 		if err != nil {
 			return nil, err
 		}
@@ -235,7 +173,7 @@ func (s *TiKVStore) Recover(ctx context.Context) (*TiKVLeader, error) {
 			return nil, ctx.Err()
 		case <-time.After(s.cfg.TakeoverWindow):
 		}
-		err = s.txn(ctx, false, true, func(g *groupState, now time.Time) error {
+		err = s.txn(ctx, true, func(g *groupState, now time.Time) error {
 			if g.Leader != old {
 				return errRetry
 			}
@@ -252,7 +190,7 @@ func (s *TiKVStore) Recover(ctx context.Context) (*TiKVLeader, error) {
 	}
 }
 func (l *TiKVLeader) update(ctx context.Context, f func(*groupState, time.Time) error) error {
-	return l.txn(ctx, false, true, func(g *groupState, now time.Time) error {
+	return l.txn(ctx, true, func(g *groupState, now time.Time) error {
 		if g.Leader.Term != l.term || g.Leader.InstanceID != l.instance {
 			return ErrFenced
 		}

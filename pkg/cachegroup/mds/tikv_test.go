@@ -77,7 +77,7 @@ func testTiKVTakeoverReplay(t *testing.T, legacy bool) {
 		t.Fatal(receipt, err)
 	}
 	var stored storedReceipt
-	if err := stores[0].txn(ctx, false, legacy, func(g *groupState, _ time.Time) error {
+	if err := stores[0].txn(ctx, legacy, func(g *groupState, _ time.Time) error {
 		stored = g.Receipts[req.RequestID]
 		if stored.Digest != readyDigest(req.Deadline, false, false) {
 			return ErrCorrupt
@@ -126,7 +126,7 @@ func testTiKVTakeoverReplay(t *testing.T, legacy bool) {
 		if _, err := leader.Apply(ctx, "node", other); !errors.Is(err, ErrExpired) {
 			t.Fatal("deadline", err)
 		}
-		if err := s.txn(ctx, false, false, func(g *groupState, _ time.Time) error {
+		if err := s.txn(ctx, false, func(g *groupState, _ time.Time) error {
 			if g.Receipts[req.RequestID] != stored {
 				return ErrCorrupt
 			}
@@ -203,7 +203,7 @@ func TestTiKVLeaseAfterTakeover(t *testing.T) {
 	}
 	// Reproduce a delayed commit by aging the persisted start timestamp,
 	// keeping the local time at which Recover returned unchanged.
-	err = b.txn(ctx, false, true, func(g *groupState, now time.Time) error {
+	err = b.txn(ctx, true, func(g *groupState, now time.Time) error {
 		g.Leader.Since = now.Add(-2 * cfg.Lease)
 		m := g.Members["b"]
 		m.LastRenewal = now.Add(-3 * cfg.Lease)

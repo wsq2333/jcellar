@@ -18,11 +18,8 @@ package mds
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"math"
-	"math/rand/v2"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -54,6 +51,9 @@ type ShardedTxn interface {
 	Set(key, value []byte) error
 	Delete(key []byte) error
 	ScanPrefix(ctx context.Context, prefix []byte) ([][2][]byte, error)
+	// Walk borrows ordered pairs from the StartTS snapshot (excluding
+	// buffered writes). Stop on false. Do not retain the borrowed slices.
+	Walk(ctx context.Context, start, end []byte, visit func([]byte, []byte) bool) error
 	Commit(ctx context.Context) error
 	Rollback() error
 }
@@ -65,11 +65,7 @@ type ShardedView struct {
 	Time     time.Time
 }
 
-type shardedStoredReceipt struct {
-	Digest  [32]byte
-	Until   time.Time
-	Receipt MutationReceipt
-}
+type shardedStoredReceipt = storedReceipt
 
 // TiKVShardedStore splits group state across disjoint prefix keys so concurrent
 // node heartbeats touch independent member and fence keys:
@@ -116,7 +112,7 @@ func NewShardedStore(kv ShardedKV, cfg Config) (*TiKVShardedStore, error) {
 	if spec != cg.RingSpecV1 && spec != cg.RingSpecV2 {
 		return nil, cg.Unsupported
 	}
-	pfx := shardedKeyPrefix + base64.RawURLEncoding.EncodeToString([]byte(cfg.GroupID)) + "/"
+	pfx := shardedKeyPrefix + groupSuffix(cfg.GroupID) + "/"
 	slots := make(chan int, renewSlots)
 	for i := 1; i <= renewSlots; i++ {
 		slots <- i
@@ -146,39 +142,15 @@ func (s *TiKVShardedStore) receiptKey(reqID string) []byte {
 func (s *TiKVShardedStore) InstanceID() string { return s.instance }
 func (l *TiKVShardedLeader) Term() uint64      { return l.term }
 
-func runTiKVTxn(ctx context.Context, kv ShardedKV, write bool, f func(ShardedTxn, time.Time) error) error {
-	for delay := time.Millisecond; ctx.Err() == nil; delay = min(50*time.Millisecond, delay*2) {
-		tx, err := kv.Begin()
-		if err != nil {
-			return err
-		}
-		now := tx.Now().UTC().Truncate(time.Millisecond)
-		if err = f(tx, now); err == nil {
-			err = ctx.Err()
-		}
-		if err != nil || !write {
-			_ = tx.Rollback()
-			return err
-		}
-		err = tx.Commit(ctx)
-		if !kv.IsWriteConflict(err) {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(delay/2 + rand.N(delay/2)):
-		}
-	}
-	return ctx.Err()
-}
-
 func (s *TiKVShardedStore) runTxn(ctx context.Context, write bool, f func(ShardedTxn, time.Time) error, prefetch ...[]byte) error {
 	return runTiKVTxn(ctx, s.kv, write, func(tx ShardedTxn, now time.Time) error {
 		if len(prefetch) > 0 {
 			if err := tx.Prefetch(ctx, prefetch...); err != nil {
 				return err
 			}
+		}
+		if err := checkFormat(ctx, s.kv, tx, s.cfg, true); err != nil {
+			return err
 		}
 		return f(tx, now)
 	})
@@ -211,7 +183,7 @@ func (s *TiKVShardedStore) readSnapshot(ctx context.Context, tx ShardedTxn) (cg.
 	if json.Unmarshal(raw, &snap) != nil {
 		return cg.TopologySnapshot{}, ErrCorrupt
 	}
-	v, st := (cg.SnapshotView{}).Update(snap, s.cfg.GroupID, snap.RingSpec)
+	v, st := (cg.SnapshotView{}).Update(snap, s.cfg.GroupID, s.ringSpec)
 	if st != cg.OK {
 		return cg.TopologySnapshot{}, st
 	}
@@ -227,7 +199,7 @@ func (s *TiKVShardedStore) readMember(ctx context.Context, tx ShardedTxn, id str
 		return cg.MemberRecord{}, false, err
 	}
 	var m cg.MemberRecord
-	if json.Unmarshal(raw, &m) != nil || m.NodeID != id || m.Generation == 0 || m.Weight == 0 || m.Address == "" {
+	if json.Unmarshal(raw, &m) != nil || m.NodeID != id || m.Generation == 0 || m.Weight == 0 || !cg.ValidNodeAddress(m.Address) || !validMemberState(m.State) || m.LastRenewal.IsZero() {
 		return cg.MemberRecord{}, false, ErrCorrupt
 	}
 	return m, true, nil
@@ -295,40 +267,14 @@ func (s *TiKVShardedStore) newLeader(term uint64) *TiKVShardedLeader {
 }
 
 func (s *TiKVShardedStore) Initialize(ctx context.Context) (*TiKVShardedLeader, error) {
-	var term uint64
-	err := s.runTxn(ctx, true, func(tx ShardedTxn, now time.Time) error {
-		l, err := s.readLeader(ctx, tx)
-		if err == nil {
-			if l.Frozen || l.InstanceID != s.instance {
-				return ErrFenced
-			}
-			term = l.Term
-			return nil
-		}
-		if !errors.Is(err, ErrUninitialized) {
-			return err
-		}
-		leader := LeaderRecord{InstanceID: s.instance, Term: 1, RenewSeq: 1, Since: now}
-		snap := cg.TopologySnapshot{
-			Major:    cg.ProtocolMajor,
-			GroupID:  s.cfg.GroupID,
-			Revision: 1,
-			RingSpec: s.ringSpec,
-			Members:  []cg.RoutingMember{},
-		}
-		if err = setJSON(tx, s.leaderKey, leader); err != nil {
-			return err
-		}
-		if err = setJSON(tx, s.snapshotKey, snap); err != nil {
-			return err
-		}
-		term = 1
-		return s.resetFences(tx, term)
-	})
+	rec, err := openGroup(ctx, s.kv, s.cfg, s.instance, s, true)
 	if err != nil {
 		return nil, err
 	}
-	return s.newLeader(term), nil
+	if rec.Frozen || rec.InstanceID != s.instance {
+		return nil, ErrFenced
+	}
+	return s.newLeader(rec.Term), nil
 }
 
 func (l *TiKVShardedLeader) fencedLeader(ctx context.Context, tx ShardedTxn) (LeaderRecord, error) {
@@ -483,17 +429,13 @@ func (l *TiKVShardedLeader) RenewAndExpire(ctx context.Context) (int, error) {
 		if pu := l.protectUntil.Load(); pu != nil && time.Now().Before(*pu) {
 			return nil
 		}
-		members, err := tx.ScanPrefix(ctx, l.memberPrefix)
+		members, err := l.readMembers(ctx, tx)
 		if err != nil {
 			return err
 		}
 		var snap *cg.TopologySnapshot
 		snapDirty := false
-		for _, kv := range members {
-			var m cg.MemberRecord
-			if json.Unmarshal(kv[1], &m) != nil {
-				return ErrCorrupt
-			}
+		for _, m := range members {
 			start := m.LastRenewal
 			if rec.Since.After(start) {
 				start = rec.Since
@@ -517,7 +459,7 @@ func (l *TiKVShardedLeader) RenewAndExpire(ctx context.Context) (int, error) {
 				snapDirty = true
 			}
 			m.State = cg.Removed
-			if err = setJSON(tx, kv[0], m); err != nil {
+			if err = setJSON(tx, l.memberKey(m.NodeID), m); err != nil {
 				return err
 			}
 			expiredCount++

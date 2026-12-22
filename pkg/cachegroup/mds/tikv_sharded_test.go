@@ -130,6 +130,20 @@ func (t *memShardedTxn) ScanPrefix(_ context.Context, prefix []byte) ([][2][]byt
 	return out, nil
 }
 
+func (t *memShardedTxn) Walk(ctx context.Context, start, end []byte, visit func([]byte, []byte) bool) error {
+	data := t.snapshot
+	for _, k := range slices.Sorted(maps.Keys(data)) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		key := []byte(k)
+		if bytes.Compare(key, start) >= 0 && (end == nil || bytes.Compare(key, end) < 0) && !visit(key, data[k]) {
+			break
+		}
+	}
+	return ctx.Err()
+}
+
 func (t *memShardedTxn) Commit(_ context.Context) error {
 	t.kv.mu.Lock()
 	defer t.kv.mu.Unlock()

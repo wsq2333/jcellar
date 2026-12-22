@@ -97,7 +97,7 @@ func (r *replica) runElection(ctx context.Context, interval time.Duration) error
 			r.leader.CompareAndSwap(&lp, nil)
 			log.Printf("cachegroup relinquished instance=%q term=%d", r.InstanceID(), leader.Term())
 		}
-		if errors.Is(err, mds.ErrCorrupt) || errors.Is(err, cg.Invalid) {
+		if errors.Is(err, mds.ErrCorrupt) || errors.Is(err, cg.Invalid) || errors.Is(err, cg.Unsupported) {
 			return err
 		}
 		select {

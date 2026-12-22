@@ -76,12 +76,11 @@ func (l *TiKVShardedLeader) writeTxn(ctx context.Context, slot int, dataKey []by
 			return err
 		}
 		return f(tx, now)
-	}, l.leaderKey, l.fenceKey(slot), dataKey)
+	}, formatKey(l.cfg.GroupID), l.leaderKey, l.fenceKey(slot), dataKey)
 }
 
 func (s *TiKVShardedStore) Recover(ctx context.Context) (*TiKVShardedLeader, error) {
-	view, err := s.View(ctx)
-	old := view.Leader
+	old, err := openGroup(ctx, s.kv, s.cfg, s.instance, s, false)
 	if err != nil {
 		return nil, err
 	}

@@ -33,8 +33,8 @@ func TestTiKVShardedIntegration(t *testing.T) {
 	kv := isolatedTiKV(t)
 	for name, run := range map[string]func(*testing.T, ShardedKV){
 		"readBarrier": testCommitBarrier, "revision": testExpectedRevision, "freeze": testFreezeResume,
-		"candidates": testConcurrentCandidates,
-		"prewrite":   testPrewriteBarrier, "expiry": testLateExpiry, "lostAck": testLostBusinessAck,
+		"candidates": testConcurrentCandidates, "layout": testLayoutRace, "upgrade": testLegacyUpgrade,
+		"prewrite": testPrewriteBarrier, "expiry": testLateExpiry, "lostAck": testLostBusinessAck,
 	} {
 		t.Run(name, func(t *testing.T) { run(t, kv) })
 	}

@@ -38,6 +38,7 @@ var commitScript = redis.NewScript(luaSource)
 var errRetry = errors.New("mds: concurrent update")
 
 type Config struct {
+	RenewInterval, ElectionTimeout     time.Duration // Normalized runtime settings for TiKV format binding.
 	GroupID                            string
 	Lease, TakeoverWindow, RetryWindow time.Duration
 	RingSpec                           string // optional; "" defaults to cg.RingSpecV1

@@ -91,15 +91,30 @@ func (t *txnkvShardedTxn) ScanPrefix(ctx context.Context, prefix []byte) ([][2][
 	return out, nil
 }
 
-func prefixEndKey(prefix []byte) []byte {
-	end := slices.Clone(prefix)
-	for i := len(end) - 1; i >= 0; i-- {
-		end[i]++
-		if end[i] != 0 {
-			return end[:i+1]
+func (t *txnkvShardedTxn) Walk(ctx context.Context, start, end []byte, visit func([]byte, []byte) bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	it, err := t.tx.Iter(start, end)
+	if err != nil {
+		return err
+	}
+	defer it.Close()
+	for it.Valid() {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if !visit(it.Key(), it.Value()) {
+			break
+		}
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if err = it.Next(); err != nil {
+			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 // NewTiKVShardedStore constructs a prefix-sharded MDS store on top of TiKV.
