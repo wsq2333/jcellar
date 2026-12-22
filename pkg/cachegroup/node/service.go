@@ -36,6 +36,7 @@ type Config struct {
 	DiskBytes, WorkBytes, BackgroundBytes                               int64
 	MaxJobs, BackgroundJobs, BackgroundWorkers, MaxWaiters, MaxRequests int
 	WorkTimeout                                                         time.Duration
+	MaxConns                                                            int // optional HTTP listener conn limit (0 defaults to MaxRequests)
 }
 type Stats struct {
 	CachedHits, CachedMisses, CachedBytes                 uint64
@@ -89,7 +90,7 @@ type Node struct {
 }
 
 func Open(c Config, p *auth.Policy) (*Node, error) {
-	if p == nil || c.MaxJobs <= c.BackgroundJobs || c.BackgroundJobs < 1 || c.BackgroundWorkers < 1 || c.BackgroundWorkers > c.BackgroundJobs || c.WorkBytes <= c.BackgroundBytes || c.BackgroundBytes < 1 || c.MaxRequests < 1 || c.MaxWaiters < 1 || c.WorkTimeout <= 0 {
+	if p == nil || c.MaxJobs <= c.BackgroundJobs || c.BackgroundJobs < 1 || c.BackgroundWorkers < 1 || c.BackgroundWorkers > c.BackgroundJobs || c.WorkBytes <= c.BackgroundBytes || c.BackgroundBytes < 1 || c.MaxRequests < 1 || c.MaxWaiters < 1 || c.MaxConns < 0 || c.WorkTimeout <= 0 {
 		return nil, cg.Invalid
 	}
 	mode, err := normalizeMode(c.Mode)

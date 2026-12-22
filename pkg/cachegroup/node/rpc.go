@@ -93,7 +93,11 @@ func (n *Node) Serve(ctx context.Context, l net.Listener) error {
 		Handler: http.HandlerFunc(n.rpc)}
 	stop := context.AfterFunc(ctx, func() { server.Close() })
 	defer stop()
-	err := server.Serve(peerListener{netutil.LimitListener(l, n.cfg.MaxRequests), p, ctx})
+	maxConns := n.cfg.MaxConns
+	if maxConns <= 0 {
+		maxConns = n.cfg.MaxRequests
+	}
+	err := server.Serve(peerListener{netutil.LimitListener(l, maxConns), p, ctx})
 	if errors.Is(err, http.ErrServerClosed) && ctx.Err() != nil {
 		return nil
 	}

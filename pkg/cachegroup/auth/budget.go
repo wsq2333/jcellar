@@ -27,6 +27,12 @@ import (
 	"golang.org/x/time/rate"
 )
 
+const (
+	MaxDirectInFlight  = 4096
+	MaxThroughInFlight = 512
+	MaxLoadInFlight    = 256
+)
+
 type SourceLimit struct {
 	MaxInFlight                int
 	BytesPerSecond, BurstBytes int64
@@ -99,15 +105,15 @@ func (s *ReadOnlySource) BindSource(limits *SourceLimits, reg prometheus.Registe
 		if cfg.Through != nil || cfg.Load != nil {
 			return cg.Invalid
 		}
-		return add("direct", cfg.Direct, 4096, nil)
+		return add("direct", cfg.Direct, MaxDirectInFlight, nil)
 	}
 	if cfg.Direct != nil {
 		return cg.Invalid
 	}
-	if err := add("through", cfg.Through, 16, nil); err != nil {
+	if err := add("through", cfg.Through, MaxThroughInFlight, nil); err != nil {
 		return err
 	}
-	if err := add("load", cfg.Load, 4, nil); err != nil {
+	if err := add("load", cfg.Load, MaxLoadInFlight, nil); err != nil {
 		return err
 	}
 	return add("probe", nil, 0, s.paths["through"].sourceBudget)

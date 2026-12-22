@@ -520,10 +520,24 @@ func TestSourceBudgetIsolation(t *testing.T) {
 }
 func TestSourceLimitValidation(t *testing.T) {
 	good := &SourceLimit{1, 100, 10}
-	for _, limit := range []*SourceLimits{{}, {Through: good}, {Direct: good, Through: good, Load: good}, {Through: good, Load: &SourceLimit{1, 0, 1}}} {
+	for _, limit := range []*SourceLimits{
+		{},
+		{Through: good},
+		{Direct: good, Through: good, Load: good},
+		{Through: good, Load: &SourceLimit{1, 0, 1}},
+		{Through: &SourceLimit{MaxThroughInFlight + 1, 100, 10}, Load: good},
+		{Through: good, Load: &SourceLimit{MaxLoadInFlight + 1, 100, 10}},
+	} {
 		s := &ReadOnlySource{identity: PeerIdentity{Role: Node}}
 		if err := s.BindSource(limit, nil); err != cg.Invalid {
-			t.Fatalf("accepted invalid limits: %v", err)
+			t.Fatalf("accepted invalid limits: %+v err=%v", limit, err)
 		}
+	}
+	s := &ReadOnlySource{identity: PeerIdentity{Role: Node}}
+	if err := s.BindSource(&SourceLimits{
+		Through: &SourceLimit{MaxThroughInFlight, 100, 10},
+		Load:    &SourceLimit{MaxLoadInFlight, 100, 10},
+	}, nil); err != nil {
+		t.Fatalf("rejected max valid limits: %v", err)
 	}
 }
