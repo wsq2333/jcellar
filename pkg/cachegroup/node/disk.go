@@ -115,6 +115,7 @@ type entry struct {
 type disk struct {
 	root       string
 	tmpDir     string
+	mode       Mode
 	lock       *flock.Flock
 	limit      int64
 	unhealthy  atomic.Bool
@@ -128,6 +129,14 @@ type disk struct {
 }
 
 func openDisk(root string, limit int64) (*disk, error) {
+	return openDiskWithMode(root, limit, ModeFSCache)
+}
+
+func openDiskWithMode(root string, limit int64, mode Mode) (*disk, error) {
+	mode, err := normalizeMode(mode)
+	if err != nil {
+		return nil, err
+	}
 	if root == "" || limit <= 0 {
 		return nil, cg.Invalid
 	}
@@ -148,6 +157,7 @@ func openDisk(root string, limit int64) (*disk, error) {
 	d := &disk{
 		root:       root,
 		tmpDir:     tmpDir,
+		mode:       mode,
 		lock:       lock,
 		limit:      limit,
 		removeFile: os.Remove,
@@ -203,6 +213,9 @@ func (d *disk) recover() error {
 		return nil
 	})
 	if err != nil {
+		return err
+	}
+	if err = verifyOrCreateModeFile(d.root, d.mode, len(saved) > 0); err != nil {
 		return err
 	}
 	sort.Slice(saved, func(i, j int) bool { return saved[i].ModTime().Before(saved[j].ModTime()) })
@@ -518,6 +531,14 @@ type multiDisk struct {
 }
 
 func openDisks(roots []string, totalLimit int64) (*multiDisk, error) {
+	return openDisksWithMode(roots, totalLimit, ModeFSCache)
+}
+
+func openDisksWithMode(roots []string, totalLimit int64, mode Mode) (*multiDisk, error) {
+	mode, err := normalizeMode(mode)
+	if err != nil {
+		return nil, err
+	}
 	if len(roots) == 0 || totalLimit <= 0 {
 		return nil, cg.Invalid
 	}
@@ -527,7 +548,7 @@ func openDisks(roots []string, totalLimit int64) (*multiDisk, error) {
 	}
 	disks := make([]*disk, 0, len(roots))
 	for _, r := range roots {
-		d, err := openDisk(r, perDisk)
+		d, err := openDiskWithMode(r, perDisk, mode)
 		if err != nil {
 			for _, opened := range disks {
 				_ = opened.close()

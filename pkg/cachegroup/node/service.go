@@ -29,14 +29,20 @@ import (
 )
 
 type Config struct {
+	Mode                                                                Mode     // fs_cache (default) or kv_cache
+	Eviction                                                            string   // "" uses mode default (sieve for fs_cache, lru for kv_cache)
 	Directory                                                           string
 	Directories                                                         []string // optional multi-NVMe root list; overrides Directory when set
+	DRAMBytes, MaxDRAMEntryBytes                                        int64    // optional L1 DRAM cache limits (0 disables L1)
 	DiskBytes, WorkBytes, BackgroundBytes                               int64
 	MaxJobs, BackgroundJobs, BackgroundWorkers, MaxWaiters, MaxRequests int
 	WorkTimeout                                                         time.Duration
 }
 type Stats struct {
 	CachedHits, CachedMisses, CachedBytes                 uint64
+	L1Hits, L1Misses, L1Evictions, L2Hits                 uint64
+	DRAMUsedBytes                                         int64
+	OldestAgeSeconds                                      float64
 	Load, Through                                         auth.SourceRead
 	Merged, Corrupt, Published, PublishFailed, LoadFailed uint64
 }
@@ -63,8 +69,10 @@ type flight struct {
 }
 type Node struct {
 	cfg              Config
+	mode             Mode
 	transportPolicy  *auth.Policy
 	policy           policy
+	l1               *DRAMCache
 	disk             store
 	owned            *multiDisk
 	ctx              context.Context
@@ -86,19 +94,45 @@ func Open(c Config, p *auth.Policy) (*Node, error) {
 	if p == nil || c.MaxJobs <= c.BackgroundJobs || c.BackgroundJobs < 1 || c.BackgroundWorkers < 1 || c.BackgroundWorkers > c.BackgroundJobs || c.WorkBytes <= c.BackgroundBytes || c.BackgroundBytes < 1 || c.MaxRequests < 1 || c.MaxWaiters < 1 || c.WorkTimeout <= 0 {
 		return nil, cg.Invalid
 	}
+	mode, err := normalizeMode(c.Mode)
+	if err != nil {
+		return nil, err
+	}
+	evPolicy := c.Eviction
+	if evPolicy == "" {
+		evPolicy = mode.DefaultEviction()
+	}
+	l1, err := NewDRAMCache(c.DRAMBytes, c.MaxDRAMEntryBytes, evPolicy)
+	if err != nil {
+		return nil, err
+	}
 	roots := c.Directories
 	if len(roots) == 0 && c.Directory != "" {
 		roots = []string{c.Directory}
 	}
-	d, err := openDisks(roots, c.DiskBytes)
+	d, err := openDisksWithMode(roots, c.DiskBytes, mode)
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Node{cfg: c, transportPolicy: p, policy: p, disk: d, owned: d, ctx: ctx, cancel: cancel, jobs: make(map[block]*flight), workers: make(chan struct{}, c.BackgroundWorkers), requests: make(chan struct{}, c.MaxRequests), diskReads: make(chan struct{}, c.MaxRequests)}, nil
+	return &Node{cfg: c, mode: mode, transportPolicy: p, policy: p, l1: l1, disk: d, owned: d, ctx: ctx, cancel: cancel, jobs: make(map[block]*flight), workers: make(chan struct{}, c.BackgroundWorkers), requests: make(chan struct{}, c.MaxRequests), diskReads: make(chan struct{}, c.MaxRequests)}, nil
 }
+func (n *Node) Mode() Mode   { return n.mode }
 func (n *Node) Active() int  { n.mu.Lock(); defer n.mu.Unlock(); return len(n.jobs) }
-func (n *Node) Stats() Stats { n.mu.Lock(); defer n.mu.Unlock(); return n.stats }
+func (n *Node) Stats() Stats {
+	n.mu.Lock()
+	st := n.stats
+	n.mu.Unlock()
+	if n.l1 != nil {
+		ls := n.l1.Stats()
+		st.L1Hits = ls.Hits
+		st.L1Misses = ls.Misses
+		st.L1Evictions = ls.Evictions
+		st.DRAMUsedBytes = ls.UsedBytes
+		st.OldestAgeSeconds = ls.OldestAgeSeconds
+	}
+	return st
+}
 func (n *Node) Drain()       { n.mu.Lock(); n.draining = true; n.mu.Unlock() }
 
 // WaitDrained runs after Drain closes admission under mu. All child work
@@ -163,6 +197,10 @@ func (n *Node) Handle(ctx context.Context, peer auth.Peer, r cg.Request) cg.Repl
 	if err := n.policy.Authorize(peer, r); err != nil {
 		return answer(failure(err))
 	}
+	// Top-layer mode gate: kv_cache nodes never serve POSIX ops (I6 / I7).
+	if n.mode == ModeKVCache {
+		return answer(cg.Unsupported)
+	}
 	n.mu.Lock()
 	if n.closed || n.draining {
 		n.mu.Unlock()
@@ -188,6 +226,38 @@ func (n *Node) Handle(ctx context.Context, peer auth.Peer, r cg.Request) cg.Repl
 	}
 	b := block{r.GroupID, r.Key}
 	wantRange := r.Operation == cg.ReadCached || r.Operation == cg.ReadThrough
+	var blockID string
+	if n.l1.Enabled() {
+		blockID = b.id()
+		if r.Operation != cg.SubmitLoad {
+			if e := n.l1.Get(blockID); e != nil {
+				if err := ctx.Err(); err != nil {
+					e.Release()
+					return answer(failure(err))
+				}
+				// Re-check authorization before delivering an L1 hit (I5).
+				if err := n.policy.Authorize(peer, r); err != nil {
+					e.Release()
+					return answer(failure(err))
+				}
+				sub, ok := e.Range(r.Range)
+				if !ok {
+					e.Release()
+					return answer(cg.Invalid)
+				}
+				out := make([]byte, len(sub))
+				copy(out, sub)
+				e.Release()
+				if r.Operation == cg.ReadCached {
+					n.mu.Lock()
+					n.stats.CachedHits++
+					n.stats.CachedBytes += uint64(r.Range.Length)
+					n.mu.Unlock()
+				}
+				return cg.Reply{Status: cg.Data, Bytes: out}
+			}
+		}
+	}
 	_, isRange := n.disk.(rangeStore)
 	data, st := n.lookup(ctx, b, r.Range, wantRange)
 	if err := ctx.Err(); err != nil {
@@ -197,6 +267,9 @@ func (n *Node) Handle(ctx context.Context, peer auth.Peer, r cg.Request) cg.Repl
 		return answer(st)
 	}
 	if st == cg.Corrupt {
+		if n.l1.Enabled() {
+			n.l1.Invalidate(blockID)
+		}
 		n.mu.Lock()
 		n.stats.Corrupt++
 		n.mu.Unlock()
@@ -211,17 +284,27 @@ func (n *Node) Handle(ctx context.Context, peer auth.Peer, r cg.Request) cg.Repl
 		if r.Operation == cg.SubmitLoad {
 			return answer(cg.Resident)
 		}
+		isFull := r.Range.Offset == 0 && r.Range.Length == b.key.BlockLength
+		if n.l1.Enabled() && isFull {
+			n.l1.Put(blockID, data)
+		}
+		n.mu.Lock()
+		n.stats.L2Hits++
 		if r.Operation == cg.ReadCached {
-			n.mu.Lock()
 			n.stats.CachedHits++
 			n.stats.CachedBytes += uint64(r.Range.Length)
-			n.mu.Unlock()
 		}
+		n.mu.Unlock()
 		if wantRange && isRange {
 			// readRange already returns a freshly owned slice of exact length r.Range.Length.
 			return cg.Reply{Status: cg.Data, Bytes: data}
 		}
 		return portion(data, r.Range)
+	}
+	if st == cg.Miss || st == cg.Unavailable {
+		if n.l1.Enabled() {
+			n.l1.Invalidate(blockID)
+		}
 	}
 	if r.Operation == cg.ReadCached {
 		if st == cg.Miss {
@@ -392,6 +475,10 @@ func (n *Node) fill(b block, j *flight, peer auth.Peer, r cg.Request) {
 			n.stats.PublishFailed++
 		} else {
 			n.stats.Published++
+			if n.l1.Enabled() {
+				// Promote to L1 only after atomic L2 publish succeeded (I4).
+				n.l1.Put(b.id(), data)
+			}
 		}
 		if errors.Is(writeErr, syscall.ENOSPC) {
 			n.retryDisk = time.Now().Add(time.Second)

@@ -167,3 +167,72 @@ func BenchmarkNodeHandleCached(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkNodeHandleCachedL1(b *testing.B) {
+	const blockSize = 4 << 20 // 4 MiB
+	d, err := openDisks([]string{b.TempDir()}, 64<<20)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer d.close()
+
+	blk, data := makeBenchBlock(blockSize)
+	if err := d.publish(blk, data); err != nil {
+		b.Fatal(err)
+	}
+	l1, err := NewDRAMCache(64<<20, 4<<20, "sieve")
+	if err != nil {
+		b.Fatal(err)
+	}
+	l1.Put(blk.id(), data)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n := &Node{
+		mode: ModeFSCache,
+		cfg: Config{
+			Mode:              ModeFSCache,
+			DiskBytes:         64 << 20,
+			DRAMBytes:         64 << 20,
+			WorkBytes:         256 << 20,
+			BackgroundBytes:   128 << 20,
+			MaxJobs:           16,
+			BackgroundJobs:    8,
+			BackgroundWorkers: 4,
+			MaxWaiters:        128,
+			MaxRequests:       128,
+			WorkTimeout:       10 * time.Second,
+		},
+		policy:    allowAllPolicy{},
+		l1:        l1,
+		disk:      d,
+		owned:     d,
+		ctx:       ctx,
+		cancel:    cancel,
+		jobs:      make(map[block]*flight),
+		workers:   make(chan struct{}, 4),
+		requests:  make(chan struct{}, 128),
+		diskReads: make(chan struct{}, 128),
+	}
+
+	for _, reqSize := range []uint32{64 << 10, 1 << 20, 4 << 20} {
+		b.Run(fmt.Sprintf("req=%d", reqSize), func(b *testing.B) {
+			req := cg.Request{
+				Major:     cg.ProtocolMajor,
+				Operation: cg.ReadCached,
+				GroupID:   blk.group,
+				Key:       blk.key,
+				Range:     cg.BlockRange{Offset: 0, Length: reqSize},
+				Deadline:  time.Now().Add(time.Hour),
+			}
+			b.SetBytes(int64(reqSize))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				rep := n.Handle(ctx, auth.Peer{}, req)
+				if rep.Status != cg.Data || len(rep.Bytes) != int(reqSize) {
+					b.Fatalf("unexpected reply: %s len=%d", rep.Status, len(rep.Bytes))
+				}
+			}
+		})
+	}
+}

@@ -30,6 +30,9 @@ type binaryAdapter struct {
 }
 
 func (a binaryAdapter) HandlePOSIX(ctx context.Context, peer auth.Peer, r cg.Request) cg.Reply {
+	if a.n.mode == ModeKVCache {
+		return answer(cg.Unsupported)
+	}
 	a.n.mu.Lock()
 	if !a.n.draining && !a.n.closed {
 		a.n.wg.Add(1)
@@ -40,7 +43,7 @@ func (a binaryAdapter) HandlePOSIX(ctx context.Context, peer auth.Peer, r cg.Req
 }
 
 func (a binaryAdapter) HandleKV(context.Context, auth.Peer, rpc.Op, []byte) (cg.Status, []byte) {
-	// KV cache storage handlers are wired in P1-T08.
+	// fs_cache rejects KV ops immediately; kv_cache handlers are wired in P1-T08.
 	return cg.Unsupported, nil
 }
 
