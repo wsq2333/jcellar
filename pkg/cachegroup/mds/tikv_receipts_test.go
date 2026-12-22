@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
@@ -56,13 +57,17 @@ func TestTiKVReceiptPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []int{64, 64, 3} {
+	for _, n := range []int{64, 64, 2} {
 		p, err = next.sweepReceipts(ctx)
 		if err != nil || p.deleted != n || p.bytes > maxSweepBytes {
 			t.Fatal(p, err)
 		}
 	}
-	if !p.wrapped || p.invalid != 2 || kv.data[key(386)] == nil || kv.data[key(387)] == nil || kv.data[key(388)] != nil || kv.data[key(0)] == nil || kv.data[string(a.cursorKey())] != nil {
+	if p.wrapped || !p.oversized || p.invalid != 2 || string(kv.data[string(a.cursorKey())]) != key(387) || kv.data[key(388)] == nil {
+		t.Fatal("oversized receipt did not end page", p)
+	}
+	p, err = next.sweepReceipts(ctx)
+	if err != nil || !p.wrapped || p.deleted != 1 || kv.data[key(386)] == nil || kv.data[key(387)] == nil || kv.data[key(388)] != nil || kv.data[key(0)] == nil || kv.data[string(a.cursorKey())] != nil {
 		t.Fatal(p)
 	}
 	if _, err = a.sweepReceipts(ctx); !errors.Is(err, ErrFenced) {
@@ -135,4 +140,125 @@ func TestTiKVReceiptFailureDoesNotStopTicks(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Only receipt scans stall. A first-key lookup reads no values and the
+// subsequent Get fails once, so the cursor must stay on the same record.
+type slowReceiptKV struct {
+	ShardedKV
+	prefix []byte
+	scans  int
+	keys   []string
+}
+type slowReceiptTxn struct {
+	ShardedTxn
+	kv *slowReceiptKV
+}
+
+func (s *slowReceiptKV) Begin() (ShardedTxn, error) {
+	tx, err := s.ShardedKV.Begin()
+	if err != nil {
+		return nil, err
+	}
+	return &slowReceiptTxn{tx, s}, nil
+}
+
+func (s *slowReceiptTxn) Walk(ctx context.Context, start, end []byte, visit func([]byte, []byte) bool) error {
+	if bytes.HasPrefix(start, s.kv.prefix) {
+		s.kv.scans++
+		if s.kv.scans == 1 {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	}
+	return s.ShardedTxn.Walk(ctx, start, end, visit)
+}
+
+func (s *slowReceiptTxn) FirstKey(ctx context.Context, start, end []byte) ([]byte, error) {
+	var first []byte
+	err := s.ShardedTxn.Walk(ctx, start, end, func(k, v []byte) bool {
+		first = bytes.Clone(k)
+		return false
+	})
+	return first, err
+}
+
+func (s *slowReceiptTxn) Get(ctx context.Context, k []byte) ([]byte, error) {
+	if bytes.HasPrefix(k, s.kv.prefix) {
+		s.kv.keys = append(s.kv.keys, string(k))
+		if len(s.kv.keys) == 1 {
+			return nil, cg.Unavailable
+		}
+	}
+	return s.ShardedTxn.Get(ctx, k)
+}
+
+func TestTiKVReceiptGCSlowPage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		kv := newMemShardedKV()
+		l, _ := newGroup(t, kv)
+		key := func(i int) string { return string(l.receiptKey(fmt.Sprintf("%03d", i))) }
+		const count = 18
+		bad := bytes.Repeat([]byte("x"), maxSweepBytes+1)
+		for i := range count {
+			kv.data[key(i)] = bad
+		}
+		kv.data[key(count)] = sweepFixture(kv.nowFn())
+		slow := &slowReceiptKV{ShardedKV: kv, prefix: l.receiptPfx}
+		l.kv = slow
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- l.Run(ctx, 200*time.Millisecond) }()
+		for i := 0; i < 600 && l.ReceiptGCStats().Round == 0; i++ {
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		stats := l.ReceiptGCStats()
+		if stats.Failures != 2 || stats.Deleted != 1 || stats.Invalid != count || slow.scans < 2 || len(slow.keys) != count+2 {
+			t.Fatal(stats, slow.scans, slow.keys)
+		}
+		if slow.keys[0] != key(0) {
+			t.Fatal("first attempt", slow.keys)
+		}
+		for i, k := range slow.keys[1:] {
+			if k != key(i) {
+				t.Fatalf("retry skipped key %d: %q", i, k)
+			}
+		}
+		if kv.data[key(count)] != nil || kv.data[string(l.cursorKey())] != nil {
+			t.Fatal("backlog did not drain and wrap")
+		}
+		for i := range count {
+			if !bytes.Equal(kv.data[key(i)], bad) {
+				t.Fatal("removed quarantined receipt", i)
+			}
+		}
+		v, err := l.View(t.Context())
+		if err != nil || v.Leader.RenewSeq < 20 {
+			t.Fatal("ticks stalled during scan", v.Leader, err)
+		}
+	})
+}
+
+func TestTiKVReceiptGCCancelScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		kv := newMemShardedKV()
+		l, _ := newGroup(t, kv)
+		slow := &slowReceiptKV{ShardedKV: kv, prefix: l.receiptPfx}
+		l.kv = slow
+		cursor := string(l.cursorKey())
+		kv.data[cursor] = l.receiptKey("a")
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); l.runReceiptGC(ctx) }()
+		synctest.Wait()
+		cancel()
+		<-done
+		if slow.scans != 1 || len(slow.keys) != 0 || !bytes.Equal(kv.data[cursor], l.receiptKey("a")) {
+			t.Fatal("canceled scan changed cursor or retried")
+		}
+	})
 }

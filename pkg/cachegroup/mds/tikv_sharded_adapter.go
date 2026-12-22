@@ -20,6 +20,7 @@ package mds
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	kvErr "github.com/tikv/client-go/v2/error"
@@ -111,11 +112,27 @@ func (c scanClient) SendRequest(ctx context.Context, addr string, req *tikvrpc.R
 }
 
 func (t *txnkvShardedTxn) Walk(ctx context.Context, start, end []byte, visit func([]byte, []byte) bool) error {
+	return t.walk(ctx, start, end, false, visit)
+}
+
+// FirstKey closes the iterator before the caller reads the value. client-go
+// resets a batch size of one to its default, so explicitly disable values.
+func (t *txnkvShardedTxn) FirstKey(ctx context.Context, start, end []byte) ([]byte, error) {
+	var key []byte
+	err := t.walk(ctx, start, end, true, func(k, _ []byte) bool {
+		key = slices.Clone(k)
+		return false
+	})
+	return key, err
+}
+
+func (t *txnkvShardedTxn) walk(ctx context.Context, start, end []byte, keysOnly bool, visit func([]byte, []byte) bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	snap := txnsnapshot.NewTiKVSnapshot(scanStore{t.client.KVStore, ctx}, t.StartTS(), 0)
 	snap.SetScanBatchSize(16)
+	snap.SetKeyOnly(keysOnly)
 	snap.SetKVReadTimeout(time.Second)
 	it, err := snap.Iter(start, end)
 	if err != nil {

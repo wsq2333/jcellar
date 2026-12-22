@@ -52,7 +52,7 @@ func (s *TiKVShardedStore) ReceiptGCStats() ReceiptStats {
 
 type sweepPage struct {
 	scanned, bytes, deleted, invalid int
-	wrapped                          bool
+	wrapped, oversized               bool
 	oldest                           time.Duration
 }
 
@@ -69,9 +69,40 @@ func decodeReceipt(raw []byte, r *shardedStoredReceipt) bool {
 	return false
 }
 
+// Use a key-only scan on TiKV. Backends without prefetch can stop their
+// ordinary walk at the first record without extending the ShardedTxn API.
+func walkReceiptPage(ctx context.Context, tx ShardedTxn, start, end []byte, single bool, visit func([]byte, []byte) bool) error {
+	if !single {
+		return tx.Walk(ctx, start, end, visit)
+	}
+	scanner, ok := tx.(interface {
+		FirstKey(context.Context, []byte, []byte) ([]byte, error)
+	})
+	if !ok {
+		return tx.Walk(ctx, start, end, visit)
+	}
+	key, err := scanner.FirstKey(ctx, start, end)
+	if err != nil || key == nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	value, err := tx.Get(ctx, key)
+	if err != nil {
+		return err
+	}
+	visit(key, value)
+	return nil
+}
+
+func (l *TiKVShardedLeader) sweepReceipts(ctx context.Context) (sweepPage, error) {
+	return l.sweepReceiptPage(ctx, false)
+}
+
 // A cursor is the last processed key, including quarantined records. A new
 // key that sorts before the cursor is examined on the next lap.
-func (l *TiKVShardedLeader) sweepReceipts(ctx context.Context) (sweepPage, error) {
+func (l *TiKVShardedLeader) sweepReceiptPage(ctx context.Context, single bool) (sweepPage, error) {
 	var page sweepPage
 	err := l.writeTxn(ctx, sweepSlot, l.cursorKey(), func(tx ShardedTxn, now time.Time) error {
 		page = sweepPage{wrapped: true}
@@ -88,7 +119,7 @@ func (l *TiKVShardedLeader) sweepReceipts(ctx context.Context) (sweepPage, error
 		}
 		var last []byte
 		var deletes [][]byte
-		err = tx.Walk(ctx, start, prefixEndKey(l.receiptPfx), func(k, v []byte) bool {
+		err = walkReceiptPage(ctx, tx, start, prefixEndKey(l.receiptPfx), single, func(k, v []byte) bool {
 			size := len(k) + len(v)
 			// Defer a regular record that doesn't fit to the beginning of the
 			// next page. A single oversized value must never pin the cursor.
@@ -104,6 +135,7 @@ func (l *TiKVShardedLeader) sweepReceipts(ctx context.Context) (sweepPage, error
 			last = append(last[:0], k...)
 			var r shardedStoredReceipt
 			if size > maxSweepBytes {
+				page.oversized = true
 				page.bytes += len(k)
 				page.invalid++
 			} else {
@@ -116,7 +148,7 @@ func (l *TiKVShardedLeader) sweepReceipts(ctx context.Context) (sweepPage, error
 					page.oldest = max(page.oldest, now.Sub(r.Until))
 				}
 			}
-			if page.scanned >= maxSweepRecords || page.bytes >= maxSweepBytes || page.deleted >= maxSweepDeletes {
+			if single || page.oversized || page.scanned >= maxSweepRecords || page.bytes >= maxSweepBytes || page.deleted >= maxSweepDeletes {
 				page.wrapped = false
 				return false
 			}
@@ -161,18 +193,22 @@ func (l *TiKVShardedLeader) runReceiptGC(ctx context.Context) {
 	var oldest time.Duration
 	var deleted int
 	delay := sweepInterval
+	single := false
 	for ctx.Err() == nil {
 		began := time.Now()
 		attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
-		page, err := l.sweepReceipts(attempt)
+		page, err := l.sweepReceiptPage(attempt, single)
 		cancel()
 		if ctx.Err() != nil || errors.Is(err, ErrFenced) {
 			return
 		}
 		if err != nil {
+			// Never infer cursor progress from an error, including lost ACKs.
+			single = true
 			l.gc.failures.Add(1)
 			delay = min(5*time.Second, delay*2)
 		} else {
+			single = single && page.oversized
 			oldest = max(oldest, page.oldest)
 			deleted += page.deleted
 			if !page.wrapped || deleted > 0 {

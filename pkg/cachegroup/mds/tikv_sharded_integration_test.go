@@ -36,6 +36,7 @@ func TestTiKVShardedIntegration(t *testing.T) {
 	kv := isolatedTiKV(t)
 	for name, run := range map[string]func(*testing.T, ShardedKV){
 		"preparedElection": testPreparedElection,
+		"receiptPointRead": testReceiptPointRead,
 		"readBarrier":      testCommitBarrier, "revision": testExpectedRevision, "freeze": testFreezeResume,
 		"candidates": testConcurrentCandidates, "layout": testLayoutRace, "upgrade": testLegacyUpgrade,
 		"prewrite": testPrewriteBarrier, "expiry": testLateExpiry, "lostAck": testLostBusinessAck,
@@ -260,4 +261,49 @@ func TestTiKVReceiptBacklog(t *testing.T) {
 		t.Fatal(page, err)
 	}
 	t.Logf("seed=%d total=%d deleted=%d elapsed=%v", count, total, deleted, time.Since(start))
+}
+
+func testReceiptPointRead(t *testing.T, kv ShardedKV) {
+	ctx := t.Context()
+	l, b := newGroup(t, kv)
+	if err := runTiKVTxn(ctx, kv, true, func(tx ShardedTxn, now time.Time) error {
+		if err := tx.Set(l.receiptKey("a"), make([]byte, maxSweepBytes+1)); err != nil {
+			return err
+		}
+		return tx.Set(l.receiptKey("b"), sweepFixture(now.Add(-time.Hour)))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := l.sweepReceiptPage(ctx, true)
+	if err != nil || page.wrapped || !page.oversized || page.invalid != 1 || page.scanned != 1 {
+		t.Fatal(page, err)
+	}
+	next, err := b.Recover(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = l.sweepReceiptPage(ctx, true); !errors.Is(err, ErrFenced) {
+		t.Fatal("old term", err)
+	}
+	page, err = next.sweepReceiptPage(ctx, true)
+	if err != nil || page.deleted != 1 || page.scanned != 1 || page.wrapped {
+		t.Fatal("resume", page, err)
+	}
+	page, err = next.sweepReceiptPage(ctx, true)
+	if err != nil || page.scanned != 0 || !page.wrapped {
+		t.Fatal("wrap", page, err)
+	}
+	if err = runTiKVTxn(ctx, kv, false, func(tx ShardedTxn, _ time.Time) error {
+		if raw, e := tx.Get(ctx, l.receiptKey("a")); e != nil || len(raw) != maxSweepBytes+1 {
+			return ErrCorrupt
+		}
+		for _, key := range [][]byte{l.receiptKey("b"), l.cursorKey()} {
+			if _, e := tx.Get(ctx, key); !kv.IsNotFound(e) {
+				return ErrCorrupt
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
