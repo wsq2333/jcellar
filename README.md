@@ -10,17 +10,35 @@
 
 ## Design Highlights
 
-- **Decoupled from JuiceFS Core**: Only three minimal compatibility seams remain in `pkg/adapter/juicefs` (`Format`, `Tiers`, `ChunkSize`, and block key naming) plus `pkg/compress` (`none`, `zstd`, `lz4`). `go.mod` drops from ~380 lines in full JuiceFS to ~60 lines with zero `replace` directives.
-- **Control Plane Off the Data Path**: Clients subscribe to monotonically versioned topology snapshots and compute consistent-hash routing locally via an immutable `atomic.Pointer[RingView]` (`jfs-cache-ring-v1`). MDS failover or transient outages do not interrupt warm reads.
-- **Strong Membership Safety & HA**: Supports conditional Redis commits (Lua script) and TiKV transactional leadership with term fencing, `RenewSeq` verification, monotonic takeover grace periods, and separate internal mTLS peer forwarding (`spiffe://<domain>/mds-peer/<group>/<id>`).
-- **Zero-Trust mTLS & Scoped Authorization**: Every RPC uses TLS 1.3 mutual authentication with SPIFFE URI SAN identities (`spiffe://<domain>/<role>/<id>`). Nodes verify group, volume UUID, block layout, and explicit grants on every request—including cache hits—and never trust peer-supplied addresses or weights.
-- **Bounded Failure Ladder & Source Budgets**: Foreground reads enforce strict deadlines with at most one topology refresh/reselection and one backup `ReadThrough`; explicit permission denials fail closed immediately. Separate concurrency and rate-limit pools isolate `direct`, `through`, and `load` origin traffic with Prometheus metrics.
-- **Safe Cache Storage & Graceful Lifecycle**: Single-flight fill coalescing avoids duplicate origin fetches for concurrent cold reads; blocks are published atomically via temp-file rename and verified before serving. Nodes support persisted drain markers (`f.Sync` + atomic rename) and controlled `status` / `ready` / `drain` / `reset` lifecycle transitions via a local Unix socket.
+- **Single-Mode Nodes, Unified Storage Engine**: Each `jcellar-node` runs in a single dedicated mode—**`fs_cache`** (read-only POSIX block cache, default `sieve` eviction) or **`kv_cache`** (metadata-free LLM KV cache, default no-TTL `lru` eviction). Mode separation lives strictly at the top layer (`node.mode` lock prevents cross-mode disk reuse), letting the underlying L1 DRAM + L2 NVMe engine dedicate 100% of resources to one workload.
+- **Tiered L1 DRAM + Multi-Disk `JCB2` Engine**:
+  - **L1 (`DRAMCache`)**: 64-shard, reference-counted immutable cache with CAS quota reservation, pluggable `SIEVE`/`LRU` eviction, and `oldest_age_seconds` telemetry.
+  - **L2 (`JCB2`)**: Multi-NVMe FNV-64a striping with `EIO`/`EROFS` bad-disk isolation, 2-level hex directory fanout, `.tmp` atomic staging, 64 per-key shard locks, and **64 KiB Castagnoli CRC32C** per sub-block for aligned `ReadAt` range reads.
+- **32B Binary Multiplexed mTLS RPC**: Optional dual-stack `pkg/cachegroup/rpc` transport (`Node.ServeBinary` alongside legacy HTTP/1.1 `Serve`) featuring a fixed 32-byte header with `HeaderCRC32C`, 256 KiB frame chunking across a 3-lane priority writer, per-connection scratch buffer reuse, `CallInto` zero-copy destination reads, strict cancel-safe write copying, and decoupled `MaxConns` vs `MaxInFlight`.
+- **Unified Key Space & `RingSpecV2` Routing**: Preserves legacy 32-byte `POSIXKey` (`jfs-cache-ring-v1`) on hash domain `0x00`, adds 48-byte `KVKey` (`PoolID + ModelSig + chained ChunkHash + SubID + ShardIndex`) on domain `0x02`, and extends routing with `FaultDomain`-aware two-pass `Owners()` / `KVOwners()`.
+- **Decoupled Control Plane & Zero-Trust mTLS**: Clients route locally via immutable `atomic.Pointer[RingView]`, surviving MDS failover without interrupting warm reads. All RPCs use TLS 1.3 mutual authentication with SPIFFE URI SAN identities (`spiffe://<domain>/<role>/<id>`), checking grants on every request—including L1 and L2 cache hits.
+- **Minimal JuiceFS Coupling**: Only three compatibility seams live in `pkg/adapter/juicefs` plus `pkg/compress` (`none`, `zstd`, `lz4`), keeping `go.mod` ~60 lines with zero `replace` directives.
+
+## Performance Highlights (Linux Microbenchmarks)
+
+Measured on Linux `amd64` with `-race` clean and `-count=3` medians (single goroutine unless noted):
+
+- **Range read (`JCB2` 64 KiB CRC32C + `ReadAt` vs legacy full-block SHA-256)**:
+  - `4 KiB`: `8.26 ms` → **`0.0189 ms`** (**437× faster**), heap `21.11 MB` → **`4.87 KB/op`**
+  - `4 MiB`: `11.74 ms` → **`0.5421 ms`** (**22× faster**), throughput **`7.74 GB/s`**
+- **Node cache hit (`L1 DRAMCache + SIEVE` vs `L2 JCB2`)**:
+  - `64 KiB`: `31.0 µs` → **`6.6 µs`** (**4.7× faster**, **`9.90 GB/s`**)
+  - `1 MiB`: `314.3 µs` → **`111.2 µs`** (**2.8× faster**, **`9.43 GB/s`**)
+- **32B Binary Mux RPC (`mTLS TLS 1.3` loopback, `CallInto`)**:
+  - `parallel 1 MiB`: **`4.55 GB/s`** median (**`5.30 GB/s`** peak), **`4.59 KB/op`** heap overhead (reused 256 KiB scratch buffer)
+  - `parallel 64 KiB`: **`2.74 GB/s`** median, **`2.15 KB/op`**
 
 ## Project Structure
 
 ```text
 .
+├── .github/workflows/ci.yml  # CI: build, notikv, vet, race tests (with redis-server)
+├── Makefile                  # build, build-notikv, vet, test, bench targets
 ├── assets/
 │   └── architecture.png      # Architecture diagram
 ├── cmd/
@@ -31,11 +49,12 @@
 │   ├── adapter/juicefs/      # Minimal JuiceFS Format & block-key compatibility layer
 │   ├── compress/             # Block codecs (none, zstd, lz4)
 │   └── cachegroup/           # Core remote cache group implementation
-│       ├── block.go / protocol.go / ring.go / snapshot.go / topology.go
+│       ├── block.go / keys.go / protocol.go / ring.go / snapshot.go / topology.go
 │       ├── auth/             # mTLS SPIFFE identity, grants, OSS source & budgets
 │       ├── client/           # Foreground reader, failover ladder & async load queue
 │       ├── mds/              # Membership state machine, Redis Lua & TiKV transactions
-│       ├── node/             # Worker service, single-flight fills, disk cache & RPC
+│       ├── node/             # Mode lock, L1 DRAMCache, SIEVE/LRU, JCB2 multiDisk, Service & ServeBinary
+│       ├── rpc/              # 32B binary multiplexed mTLS RPC (frame, priority writer, server, MuxPool)
 │       └── runtime/          # Config loading, HA forwarding, lifecycle & metrics
 ├── deploy/csi/cache-group/   # Reference Kubernetes manifest template
 ├── LICENSE                   # Apache-2.0
@@ -136,23 +155,32 @@ All configuration files are parsed strictly (`DisallowUnknownFields`).
 ./bin/jcellar-ctl /run/group/node.json reset  "$GENERATION"
 ```
 
-A reference Kubernetes single-MDS / single-node template is included at [deploy/csi/cache-group/backend.yaml.tmpl](deploy/csi/cache-group/backend.yaml.tmpl) (update the container image and command to invoke `jcellar-mds` / `jcellar-node` when deploying standalone binaries).
+A reference Kubernetes single-MDS / single-node template is included at [deploy/csi/cache-group/backend.yaml.tmpl](deploy/csi/cache-group/backend.yaml.tmpl) (replace the container image with your built `jcellar` image).
 
-### 4. Run Tests
+### 4. Run Tests & Benchmarks
 
 ```sh
-go vet ./...
-go test -count=1 ./...
+make vet
+make test      # runs go test -race -shuffle=on -count=1 ./...
+make bench     # runs node microbenchmarks
 ```
 
 Live Redis and PD/TiKV integration tests are skipped automatically when those external services are not available.
 
-## Roadmap
+## Status & Roadmap
 
-- **P0 Data-Plane Optimizations**: Sub-block CRC32C checksums with aligned `ReadAt`, multi-NVMe sharded storage with reduced lock contention, multiplexed binary mTLS RPC replacing HTTP/1.1+JSON, configurable concurrency/memory limits, and `OwnerPull` / client-seed cold reads.
-- **Metadata-Free LLM KV Cache**: Namespace-isolated `KVKey` space (`BatchExists` / `BatchGet` / `BatchPut`) and C ABI / shm client SDK.
-- **Inference Framework Integration**: **LMCache** `RemoteConnector` plugin first, followed by vLLM v1 `KVConnector` and SGLang `HiCache`.
-- **Erasure Coding & Scale**: Reed-Solomon EC (`4+2` / `10+2`) with best-effort probabilistic client repair, sharded TiKV control-plane state, event-driven topology watch push, and weighted heterogeneous nodes.
+| Area | Status | Notes |
+|---|---|---|
+| Baseline, Makefile & CI (`P1-T01`) | ✅ Done | Build, `notikv`, `vet`, `-race -shuffle=on`, microbenchmarks |
+| Unified `POSIX`/`KV` keys & `RingSpecV2` (`P1-T02`) | ✅ Done | `48B KVKey`, 3-domain hashing, `FaultDomain`-aware `Owners()`/`KVOwners()` |
+| Multi-disk `JCB2` + 64 KiB CRC32C (`P1-T03`) | ✅ Done | Aligned `ReadAt`, 64 shard locks, `EIO`/`EROFS` disk isolation |
+| 32B Binary Multiplexed mTLS RPC (`P1-T04`) | ✅ Done | `pkg/cachegroup/rpc` + `Node.ServeBinary` (runtime wiring pending) |
+| L1 DRAM + Single-Mode `fs_cache`/`kv_cache` (`P1-T05`) | ✅ Done | 64-shard `DRAMCache`, `SIEVE`/`LRU`, CAS quota, `node.mode` lock |
+| Sharded TiKV & Event-Driven Watch (`P1-T06`) | ⏳ Planned | Prefix-sharded state, `watchHub`, configurable `Weight` / `FaultDomain` |
+| Configurable POSIX Limits & `OwnerPull` (`P1-T07`) | ⏳ Planned | Single-flight streaming origin pull & client-seed modes |
+| `kv_cache` Handlers (`P1-T08`) | ⏳ Planned | Default `R=1` (+ optional `R=2`), idempotent `KVPut`, prefix matching |
+| `jcellar-kv` C ABI & LMCache Plugin (`P1-T09`–`T10`) | ⏳ Planned | Zero-copy pinned host buffer SDK + `jcellar://` `RemoteConnector` |
+| Phase 2 (Deferred) | ⏳ Deferred | Reed-Solomon EC (`4+2`/`10+2`) + probabilistic `KVRepair`, multi-object-store backends, native vLLM v1 / SGLang HiCache plugins |
 
 ## Acknowledgments & Attribution
 
