@@ -137,7 +137,7 @@ func localAdmin(ctx context.Context, root string, commands chan<- adminCall) err
 
 func (c *controlClient) own(ctx context.Context, mutation *heartbeat) (memberState, error) {
 	var out memberState
-	attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
+	attempt, cancel := context.WithTimeout(ctx, nodeRequestTimeout)
 	defer cancel()
 	path, method := "/v1/member/self?group="+url.QueryEscape(c.group), "GET"
 	var body io.Reader
@@ -257,7 +257,7 @@ func (c Config) runLifecycle(ctx context.Context, ctl *controlClient, p *auth.Po
 	}
 	status := AdminStatus{Generation: gen, Phase: "registering"}
 	request := func(op mds.Operation) heartbeat {
-		return heartbeat{Group: c.Group, Generation: gen, Operation: op, RequestID: uuid.NewString(), Deadline: time.Now().Add(20 * time.Second)}
+		return heartbeat{Group: c.Group, Generation: gen, Operation: op, RequestID: uuid.NewString(), Deadline: time.Now().Add(nodeOperationWindow)}
 	}
 	h := request(mds.Register)
 	var seq uint64
@@ -349,7 +349,7 @@ func (c Config) runLifecycle(ctx context.Context, ctl *controlClient, p *auth.Po
 			if !time.Now().Before(h.Deadline) {
 				return cg.Deadline
 			}
-			a, cancel := context.WithTimeout(ctx, 2*time.Second)
+			a, cancel := context.WithTimeout(ctx, nodeRequestTimeout)
 			err := ctl.send(a, h)
 			cancel()
 			if errors.Is(err, cg.Denied) || errors.Is(err, mds.ErrConflict) {
@@ -434,13 +434,13 @@ func (c Config) runLifecycle(ctx context.Context, ctl *controlClient, p *auth.Po
 		}
 		if status.Phase != "removing" && time.Now().After(renewAt) {
 			seq++
-			a, stop := context.WithTimeout(ctx, 2*time.Second)
+			a, stop := context.WithTimeout(ctx, nodeRequestTimeout)
 			e := ctl.send(a, heartbeat{Group: c.Group, Generation: gen, Seq: seq, Operation: "renew"})
 			stop()
 			if errors.Is(e, cg.Denied) || errors.Is(e, mds.ErrConflict) {
 				return e
 			}
-			renewAt = time.Now().Add(3 * time.Second)
+			renewAt = time.Now().Add(nodeHeartbeatInterval)
 		}
 	}
 }

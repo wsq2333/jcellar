@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -33,14 +34,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	meta "github.com/wsq2333/jcellar/pkg/adapter/juicefs"
 	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/auth"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/auth/volumeconfig"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/client"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/mds"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/node"
-	meta "github.com/wsq2333/jcellar/pkg/adapter/juicefs"
-	"github.com/prometheus/client_golang/prometheus"
 )
 
 // NodeSpec describes a trusted cache node's advertised address and routing metadata.
@@ -106,14 +107,24 @@ func (c Config) ringSpec() (string, error) {
 	}
 }
 
+const (
+	nodeHeartbeatInterval = 3 * time.Second
+	nodeRequestTimeout    = 2 * time.Second
+	nodeOperationWindow   = 20 * time.Second
+	minNodeLease          = 2*nodeHeartbeatInterval + 2*nodeRequestTimeout + 2*time.Second
+	minRetryWindow        = nodeOperationWindow + 2*time.Second
+)
+
 func (c Config) mdsTiming() (mds.Config, time.Duration, time.Duration, error) {
 	spec, err := c.ringSpec()
 	if err != nil {
 		return mds.Config{}, 0, 0, err
 	}
 	t := c.Timing
-	if t.LeaseSeconds < 0 || t.TakeoverWindowSeconds < 0 || t.RetryWindowSeconds < 0 || t.RenewIntervalSeconds < 0 || t.ElectionTimeoutSeconds < 0 {
-		return mds.Config{}, 0, 0, cg.Invalid
+	for _, seconds := range []int{t.LeaseSeconds, t.TakeoverWindowSeconds, t.RetryWindowSeconds, t.RenewIntervalSeconds, t.ElectionTimeoutSeconds} {
+		if seconds < 0 || int64(seconds) > math.MaxInt64/int64(time.Second) {
+			return mds.Config{}, 0, 0, cg.Invalid
+		}
 	}
 	lease := 15 * time.Second
 	if t.LeaseSeconds > 0 {
@@ -131,19 +142,24 @@ func (c Config) mdsTiming() (mds.Config, time.Duration, time.Duration, error) {
 	if t.RenewIntervalSeconds > 0 {
 		renew = time.Duration(t.RenewIntervalSeconds) * time.Second
 	}
-	election := takeover + 5*time.Second
-	if t.ElectionTimeoutSeconds > 0 {
-		election = time.Duration(t.ElectionTimeoutSeconds) * time.Second
+	election := time.Duration(t.ElectionTimeoutSeconds) * time.Second
+	if election == 0 {
+		if takeover > math.MaxInt64-5*time.Second {
+			return mds.Config{}, 0, 0, cg.Invalid
+		}
+		election = takeover + 5*time.Second
 	}
-	if renew <= 0 || renew >= lease || renew >= takeover || election <= takeover {
+	if lease < minNodeLease || retry < minRetryWindow || renew <= 0 || renew >= lease || renew > takeover/2 || election <= takeover {
 		return mds.Config{}, 0, 0, cg.Invalid
 	}
 	return mds.Config{
-		GroupID:        c.Group,
-		RingSpec:       spec,
-		Lease:          lease,
-		TakeoverWindow: takeover,
-		RetryWindow:    retry,
+		GroupID:         c.Group,
+		RenewInterval:   renew,
+		ElectionTimeout: election,
+		RingSpec:        spec,
+		Lease:           lease,
+		TakeoverWindow:  takeover,
+		RetryWindow:     retry,
 	}, renew, election, nil
 }
 
@@ -270,6 +286,10 @@ func StartMountWithMetrics(ctx context.Context, path string, f *meta.Format, par
 	if err != nil {
 		return nil, nil, err
 	}
+	spec, err := c.ringSpec()
+	if err != nil {
+		return nil, nil, err
+	}
 	if len(c.TraceKeys) > 1024 {
 		return nil, nil, cg.Invalid
 	}
@@ -287,7 +307,7 @@ func StartMountWithMetrics(ctx context.Context, path string, f *meta.Format, par
 	if err != nil {
 		return nil, nil, err
 	}
-	t, err := cg.StartTopology(ctx, ctl, cg.TopologyConfig{GroupID: c.Group, StartupTimeout: 12 * time.Second, FetchTimeout: 2 * time.Second, RecheckInterval: 15 * time.Second, MinBackoff: 100 * time.Millisecond, MaxBackoff: 2 * time.Second})
+	t, err := cg.StartTopology(ctx, ctl, cg.TopologyConfig{GroupID: c.Group, RingSpec: spec, StartupTimeout: 12 * time.Second, FetchTimeout: 2 * time.Second, RecheckInterval: 15 * time.Second, MinBackoff: 100 * time.Millisecond, MaxBackoff: 2 * time.Second})
 	if err != nil {
 		ctl.http.CloseIdleConnections()
 		return nil, nil, err

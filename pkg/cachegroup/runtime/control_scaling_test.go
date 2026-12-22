@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -330,8 +331,18 @@ func TestHAFlexiblePeerCountAndTiming(t *testing.T) {
 				Peers:    peers,
 			},
 		}
-		if _, err := newPeerNetwork(c); err != nil {
+		p, err := newPeerNetwork(c)
+		if err != nil {
 			t.Fatalf("count=%d unexpected error: %v", count, err)
+		}
+		c.RingSpec = cg.RingSpecV1
+		c.Timing.RenewIntervalSeconds = 2
+		if q, err := newPeerNetwork(c); err != nil || q.digest != p.digest {
+			t.Fatal("explicit defaults", err)
+		}
+		c.Timing.RenewIntervalSeconds = 3
+		if q, err := newPeerNetwork(c); err != nil || q.digest == p.digest {
+			t.Fatal("different HA timing accepted", err)
 		}
 	}
 
@@ -370,6 +381,12 @@ func TestHAFlexiblePeerCountAndTiming(t *testing.T) {
 
 	// Invalid timing combinations.
 	for _, bad := range []Config{
+		{Timing: TimingConfig{LeaseSeconds: 11}},
+		{Timing: TimingConfig{RetryWindowSeconds: 21}},
+		{Timing: TimingConfig{RenewIntervalSeconds: 4, TakeoverWindowSeconds: 7}},
+		{Timing: TimingConfig{RenewIntervalSeconds: 12, TakeoverWindowSeconds: 24, LeaseSeconds: 12}},
+		{Timing: TimingConfig{LeaseSeconds: math.MaxInt}},
+		{Timing: TimingConfig{TakeoverWindowSeconds: math.MaxInt}},
 		{Group: "g", RingSpec: "invalid-spec"},
 		{Group: "g", Timing: TimingConfig{TakeoverWindowSeconds: 5, RenewIntervalSeconds: 5}},
 		{Group: "g", Timing: TimingConfig{TakeoverWindowSeconds: 6, ElectionTimeoutSeconds: 6}},
@@ -560,6 +577,30 @@ func TestWatchLeaderFencedDuringRefresh(t *testing.T) {
 	}
 	w.hub.publish(cg.TopologySnapshot{Revision: 2})
 	if _, _, err := w.waitState(); err != cg.Unavailable {
+		t.Fatal(err)
+	}
+}
+
+func TestMDSProtocolAndTimingContract(t *testing.T) {
+	for _, c := range []Config{{TiKVSharded: true, RedisURLFile: "redis"}, {RingSpec: cg.RingSpecV2, RedisURLFile: "redis"}, {PDEndpoints: []string{"pd"}, RingSpec: cg.RingSpecV2}} {
+		if err := c.ServeMDS(t.Context()); err != cg.Invalid && err != cg.Unsupported {
+			t.Fatal(err)
+		}
+	}
+	a, _, _, _ := (Config{}).mdsTiming()
+	c := Config{Timing: TimingConfig{LeaseSeconds: 15, TakeoverWindowSeconds: 6, RetryWindowSeconds: 30, RenewIntervalSeconds: 2, ElectionTimeoutSeconds: 11}, RingSpec: cg.RingSpecV1}
+	b, _, _, err := c.mdsTiming()
+	if err != nil || a != b {
+		t.Fatal(a, b, err)
+	}
+	c.Timing.ElectionTimeoutSeconds++
+	b, _, _, err = c.mdsTiming()
+	if err != nil || a.TimingDigest() == b.TimingDigest() {
+		t.Fatal(b, err)
+	}
+	c.Timing.LeaseSeconds = 12
+	c.Timing.RetryWindowSeconds = 22
+	if _, _, _, err = c.mdsTiming(); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -40,12 +40,12 @@ import (
 	"testing"
 	"time"
 
+	meta "github.com/wsq2333/jcellar/pkg/adapter/juicefs"
+	object "github.com/wsq2333/jcellar/pkg/adapter/juicefs"
 	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/auth"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/client"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/mds"
-	meta "github.com/wsq2333/jcellar/pkg/adapter/juicefs"
-	object "github.com/wsq2333/jcellar/pkg/adapter/juicefs"
 	"gopkg.in/yaml.v3"
 )
 
@@ -167,8 +167,15 @@ func controlFixture(t *testing.T, ctx context.Context, dir string) (Config, func
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+	m, identity := identityFixture(t, dir, "clips")
+	m.RedisURLFile = save(t, filepath.Join(dir, "redis"), []byte("redis://"+redisAddr))
+	return m, identity
+}
+
+func identityFixture(t *testing.T, dir, group string) (Config, func(string, string) Config) {
+	t.Helper()
 	nodeAddr, mdsAddr := freeAddress(t), freeAddress(t)
-	base := Config{Group: "clips", VolumeUUID: "10000000-0000-4000-8000-000000000001", Domain: "train", ControlURL: "https://" + mdsAddr, Mounts: []string{"a", "b"}, Nodes: map[string]string{"n": nodeAddr}}
+	base := Config{Group: group, VolumeUUID: "10000000-0000-4000-8000-000000000001", Domain: "train", ControlURL: "https://" + mdsAddr, Mounts: []string{"a", "b"}, Nodes: map[string]string{"n": nodeAddr}}
 	// One temporary CA, distinct role certificates and client-auth on node heartbeats.
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	ca := &x509.Certificate{SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
@@ -195,9 +202,8 @@ func controlFixture(t *testing.T, ctx context.Context, dir string) (Config, func
 		cfg.KeyFile = save(t, filepath.Join(dir, id+".key"), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: priv}))
 		return cfg
 	}
-	m := identity("mds", "clips")
+	m := identity("mds", group)
 	m.Listen = mdsAddr
-	m.RedisURLFile = save(t, filepath.Join(dir, "redis"), []byte("redis://"+redisAddr))
 	return m, identity
 }
 
@@ -497,4 +503,188 @@ func TestSourceMetricsPaths(t *testing.T) {
 		}
 	}
 	t.Fatal("reselection not visible")
+}
+
+func TestRedisMountProbe(t *testing.T) {
+	if _, err := exec.LookPath("redis-server"); err != nil {
+		t.Skip("requires redis-server")
+	}
+	testMountProbe(t, nil, false, cg.RingSpecV1)
+}
+
+func testMountProbe(t *testing.T, pd []string, sharded bool, spec string) {
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	var m Config
+	var identity func(string, string) Config
+	if len(pd) == 0 {
+		m, identity = controlFixture(t, ctx, dir)
+	} else {
+		m, identity = identityFixture(t, dir, "group-"+strconv.FormatInt(time.Now().UnixNano(), 10))
+		m.PDEndpoints = pd
+	}
+	m.RingSpec = spec
+	m.TiKVSharded = sharded
+	done := make(chan error, 1)
+	go func() { done <- m.ServeMDS(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, http.ErrServerClosed) {
+				t.Error("MDS stopped", err)
+			}
+		case <-time.After(4 * time.Second):
+			t.Error("MDS failed to stop")
+		}
+	}()
+	f := meta.Format{Name: "clips", UUID: m.VolumeUUID, Bucket: "infra", Storage: "oss", BlockSize: 4, Compression: "none", Tiers: object.NewTiers("")}
+	mount := identity("mount", "a")
+	mount.RingSpec = spec
+	reader, closeMount, err := StartMount(ctx, jsonFile(t, filepath.Join(dir, "mount.json"), mount), &f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeMount()
+	node := identity("node", "n")
+	k, err := node.credentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl, err := node.control(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctl.http.CloseIdleConnections()
+	for _, op := range []mds.Operation{mds.Register, mds.MarkReady} {
+		if err = ctl.send(ctx, heartbeat{Group: m.Group, Generation: 1, Operation: op, RequestID: string(op), Deadline: time.Now().Add(nodeOperationWindow)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for reader.Topology.Current().Revision() != 2 {
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if err = reader.Topology.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := mount.NewProbe(ctx, &f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	if probe.Revision() != 2 || probe.snapshot.RingSpec != spec {
+		t.Fatal(probe.snapshot)
+	}
+	if err = probe.Confirm(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Opt-in because the check spans ten real leases. Use a child process to
+// give the OSS client a private trust store, as in TestSingleNodeRead.
+func TestNodeLeaseSoak(t *testing.T) {
+	if os.Getenv("JCELLAR_LEASE_SOAK") != "1" {
+		t.Skip("set JCELLAR_LEASE_SOAK=1")
+	}
+	if _, err := exec.LookPath("redis-server"); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	endpoint := os.Getenv("JCELLAR_LEASE_TEST_SOURCE")
+	if endpoint == "" {
+		source := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "4")
+			_, _ = w.Write([]byte("abcd"))
+		}))
+		defer source.Close()
+		ca := save(t, filepath.Join(dir, "source.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: source.Certificate().Raw}))
+		child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestNodeLeaseSoak$", "-test.v", "-test.timeout=4m")
+		child.Env = append(os.Environ(), "JCELLAR_LEASE_TEST_SOURCE="+source.URL, "SSL_CERT_FILE="+ca)
+		if out, err := child.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	m, identity := controlFixture(t, ctx, dir)
+	m.Timing = TimingConfig{LeaseSeconds: 12, RetryWindowSeconds: 22}
+	m.Nodes["life"] = freeAddress(t)
+	f := meta.Format{Name: "clips", UUID: m.VolumeUUID, Bucket: "infra", Storage: "oss", BlockSize: 4, Compression: "none", Tiers: object.NewTiers("")}
+	format := jsonFile(t, filepath.Join(dir, "format"), f)
+	oss := jsonFile(t, filepath.Join(dir, "oss"), auth.OSSConfig{Bucket: "infra", Volume: "clips", Endpoint: endpoint, Region: "test-region", AccessKey: "node-key", SecretKey: "local-test-only"})
+	makeNode := func(id string) Config {
+		n := identity("node", id)
+		n.FormatFile = format
+		n.OSSFile = oss
+		n.Directory = t.TempDir()
+		n.DiskBytes = 1 << 20
+		n.Listen = m.Nodes[id]
+		return n
+	}
+	normal, life := makeNode("n"), makeNode("life")
+	life.Lifecycle = &LifecycleConfig{Probe: cg.BlockKey{VolumeUUID: [16]byte{0x10, 6: 0x40, 8: 0x80, 15: 1}, SliceID: 1, BlockLength: 4}}
+	mount := identity("mount", "a")
+	k, err := mount.credentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl, err := mount.control(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctl.http.CloseIdleConnections()
+	done := make(chan error, 3)
+	go func() { done <- m.ServeMDS(ctx) }()
+	go func() { done <- normal.ServeNode(ctx) }()
+	go func() { done <- life.ServeNode(ctx) }()
+	defer func() {
+		cancel()
+		for range 3 {
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("service did not stop")
+				return
+			}
+		}
+	}()
+	var ready time.Time
+	var revision uint64
+	for {
+		select {
+		case err := <-done:
+			done <- err
+			t.Fatal("service stopped", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Second):
+		}
+		if ready.IsZero() {
+			if status, e := life.NodeCommand(ctx, "status", 0); e == nil && status.Phase == "joining" {
+				if _, e = life.NodeCommand(ctx, "ready", status.Generation); e != nil {
+					t.Fatal(e)
+				}
+			}
+		}
+		snap, err := ctl.Fetch(ctx, m.Group, 0)
+		if ready.IsZero() {
+			if err != nil || len(snap.Members) != 2 {
+				continue
+			}
+			ready = time.Now()
+			revision = snap.Revision
+		}
+		if err != nil || snap.Revision != revision || len(snap.Members) != 2 {
+			t.Fatal("lost Ready projection", snap, err)
+		}
+		if time.Since(ready) >= 10*minNodeLease {
+			return
+		}
+	}
 }

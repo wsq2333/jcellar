@@ -27,11 +27,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	meta "github.com/wsq2333/jcellar/pkg/adapter/juicefs"
 	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/auth"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/mds"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/node"
-	meta "github.com/wsq2333/jcellar/pkg/adapter/juicefs"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -142,9 +142,9 @@ func (c Config) ServeNode(ctx context.Context) error {
 	}
 	g.Go(func() error {
 		for _, op := range []mds.Operation{mds.Register, mds.MarkReady} {
-			h := heartbeat{Group: c.Group, Generation: generation, Operation: op, RequestID: uuid.NewString(), Deadline: time.Now().Add(20 * time.Second)}
+			h := heartbeat{Group: c.Group, Generation: generation, Operation: op, RequestID: uuid.NewString(), Deadline: time.Now().Add(nodeOperationWindow)}
 			for {
-				attempt, stop := context.WithTimeout(ctx, 2*time.Second)
+				attempt, stop := context.WithTimeout(ctx, nodeRequestTimeout)
 				err := ctl.send(attempt, h)
 				stop()
 				if err == nil {
@@ -161,7 +161,7 @@ func (c Config) ServeNode(ctx context.Context) error {
 			}
 		}
 		var previous node.Stats
-		ticker := time.NewTicker(3 * time.Second)
+		ticker := time.NewTicker(nodeHeartbeatInterval)
 		defer ticker.Stop()
 		for seq := uint64(1); ; seq++ {
 			select {
@@ -169,7 +169,7 @@ func (c Config) ServeNode(ctx context.Context) error {
 				return ctx.Err()
 			case <-ticker.C:
 			}
-			attempt, stop := context.WithTimeout(ctx, 2*time.Second)
+			attempt, stop := context.WithTimeout(ctx, nodeRequestTimeout)
 			current := n.Stats()
 			if current != previous {
 				log.Printf("cache group %q node %q generation %d hits=%d hit_bytes=%d load_gets=%d through_gets=%d published=%d", c.Group, c.ID, generation, current.CachedHits, current.CachedBytes, current.Load.Gets, current.Through.Gets, current.Published)

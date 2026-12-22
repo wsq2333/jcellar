@@ -333,3 +333,13 @@ func (l *TiKVLeader) Run(ctx context.Context, interval time.Duration) error {
 		}
 	}
 }
+
+// UpdateTiKVTiming conditionally changes a stopped group's timing contract.
+// Pass normalized settings. The operator must drain all writers first.
+func UpdateTiKVTiming(ctx context.Context, client *txnkv.Client, old, next Config, sharded bool) error {
+	if client == nil || next.GroupID == "" || next.Lease <= 0 || next.RetryWindow <= 0 || next.RenewInterval <= 0 ||
+		next.RenewInterval >= next.Lease || next.RenewInterval > next.TakeoverWindow/2 || next.ElectionTimeout <= next.TakeoverWindow {
+		return cg.Invalid
+	}
+	return compareAndSwapTiming(ctx, txnkvShardedAdapter{client}, old, next, sharded)
+}

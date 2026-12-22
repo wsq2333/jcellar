@@ -90,10 +90,12 @@ func newPeerNetwork(c Config) (*peerNetwork, error) {
 		slices.Sort(result)
 		return result
 	}
-	digestParts := []any{c.Domain, c.Group, c.Nodes, sorted(c.Mounts), sorted(c.ProbeMounts), sorted(c.PDEndpoints), h.Peers}
-	if len(c.NodeMeta) > 0 || c.RingSpec != "" || c.TiKVSharded {
-		digestParts = append(digestParts, c.NodeMeta, c.RingSpec, c.TiKVSharded)
+	timing, _, _, err := c.mdsTiming()
+	if err != nil {
+		return nil, err
 	}
+	digestParts := []any{c.Domain, c.Group, c.Nodes, sorted(c.Mounts), sorted(c.ProbeMounts), sorted(c.PDEndpoints), h.Peers}
+	digestParts = append(digestParts, c.NodeMeta, timing.RingSpec, c.TiKVSharded, timing.TimingDigest())
 	data, err := json.Marshal(digestParts)
 	if err != nil {
 		return nil, err

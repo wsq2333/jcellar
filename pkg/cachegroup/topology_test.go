@@ -78,7 +78,8 @@ func startFixture(t *testing.T, first TopologySnapshot) (*TopologySubscriber, *s
 	t.Helper()
 	src := &scriptedSource{fetch: make(chan sourceCall), watch: make(chan sourceCall)}
 	go func() { c := <-src.fetch; c.answer <- sourceReply{snapshot: first} }()
-	cfg := TopologyConfig{"g", time.Second, time.Second, time.Minute, time.Millisecond, 10 * time.Millisecond}
+	cfg := TopologyConfig{GroupID: "g", StartupTimeout: time.Second, FetchTimeout: time.Second, RecheckInterval: time.Minute, MinBackoff: time.Millisecond, MaxBackoff: 10 * time.Millisecond}
+	cfg.RingSpec = first.RingSpec
 	s, err := StartTopology(context.Background(), src, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -206,7 +207,7 @@ func TestTopologyRefreshAndDisconnect(t *testing.T) {
 func TestTopologyStartup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		src := &scriptedSource{fetch: make(chan sourceCall), watch: make(chan sourceCall)}
-		cfg := TopologyConfig{"g", time.Second, 10 * time.Millisecond, time.Minute, time.Millisecond, 10 * time.Millisecond}
+		cfg := TopologyConfig{GroupID: "g", StartupTimeout: time.Second, FetchTimeout: 10 * time.Millisecond, RecheckInterval: time.Minute, MinBackoff: time.Millisecond, MaxBackoff: 10 * time.Millisecond}
 		s, err := StartTopology(context.Background(), src, cfg)
 		if s != nil || !errors.Is(err, context.DeadlineExceeded) || src.active.Load() != 0 {
 			t.Fatalf("%v %v", s, err)
@@ -345,5 +346,28 @@ func TestTopologyWatchBackoff(t *testing.T) {
 			t.Fatalf("3 failed watches and 4 healthy rechecks counted as %d reconnects", got)
 		}
 		failWatch(s.cfg.MinBackoff)
+	})
+}
+
+func TestTopologyV2FetchWatchAndRefetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v2 := func(rev uint64) TopologySnapshot { s := topologyFixture(rev); s.RingSpec = RingSpecV2; return s }
+		sub, src := startFixture(t, v2(1))
+		defer sub.Close()
+		(<-src.watch).answer <- sourceReply{snapshot: v2(2)}
+		next := <-src.watch
+		if next.min != 2 {
+			t.Fatal(next.min)
+		}
+		current := sub.Current()
+		next.answer <- sourceReply{snapshot: topologyFixture(3)}
+		fetch := <-src.fetch
+		if fetch.min != 2 || sub.Current() != current || sub.Stats().Rejected[Unsupported] == 0 {
+			t.Fatal(sub.Stats())
+		}
+		fetch.answer <- sourceReply{snapshot: v2(3)}
+		if c := <-src.watch; c.min != 3 || sub.Current().Revision() != 3 {
+			t.Fatal(c.min)
+		}
 	})
 }

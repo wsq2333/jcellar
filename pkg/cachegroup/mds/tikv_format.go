@@ -313,3 +313,17 @@ func (s *TiKVShardedStore) validateGroup(ctx context.Context, tx ShardedTxn, leg
 	}
 	return leader, nil
 }
+
+// compareAndSwapTiming requires all writers stopped and in-flight commits
+// drained. The format key is deliberately read-only on normal request paths.
+func compareAndSwapTiming(ctx context.Context, kv ShardedKV, old, next Config, sharded bool) error {
+	if old.GroupID != next.GroupID || old.format(sharded).RingSpec != next.format(sharded).RingSpec {
+		return cg.Invalid
+	}
+	return runTiKVTxn(ctx, kv, true, func(tx ShardedTxn, _ time.Time) error {
+		if err := checkFormat(ctx, kv, tx, old, sharded); err != nil {
+			return err
+		}
+		return setJSON(tx, formatKey(old.GroupID), next.format(sharded))
+	})
+}

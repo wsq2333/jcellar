@@ -53,6 +53,9 @@ type RedisStore struct {
 }
 
 func NewRedisStore(client *redis.Client, cfg Config) (*RedisStore, error) {
+	if cfg.RingSpec != "" && cfg.RingSpec != cg.RingSpecV1 {
+		return nil, cg.Unsupported
+	}
 	if client == nil || cfg.GroupID == "" || !utf8.ValidString(cfg.GroupID) {
 		return nil, cg.Invalid
 	}

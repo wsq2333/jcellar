@@ -37,6 +37,7 @@ type SnapshotSource interface {
 }
 
 type TopologyConfig struct {
+	RingSpec                                      string // Empty selects V1.
 	GroupID                                       string
 	StartupTimeout, FetchTimeout, RecheckInterval time.Duration
 	MinBackoff, MaxBackoff                        time.Duration
@@ -76,6 +77,12 @@ type TopologySubscriber struct {
 func StartTopology(mount context.Context, source SnapshotSource, cfg TopologyConfig) (*TopologySubscriber, error) {
 	if source == nil || cfg.GroupID == "" || cfg.StartupTimeout <= 0 || cfg.FetchTimeout <= 0 || cfg.RecheckInterval <= 0 || cfg.MinBackoff <= 0 || cfg.MaxBackoff < cfg.MinBackoff {
 		return nil, Invalid
+	}
+	if cfg.RingSpec == "" {
+		cfg.RingSpec = RingSpecV1
+	}
+	if cfg.RingSpec != RingSpecV1 && cfg.RingSpec != RingSpecV2 {
+		return nil, Unsupported
 	}
 	ctx, stop := context.WithCancel(mount)
 	s := &TopologySubscriber{source: source, cfg: cfg, stop: stop, done: make(chan struct{}), wake: make(chan struct{}, 1), stats: TopologyStats{Rejected: make(map[Status]uint64)}}
@@ -158,7 +165,7 @@ func (s *TopologySubscriber) accept(next TopologySnapshot, authoritative bool) e
 		old = ring.view
 		revision = ring.Revision()
 	}
-	view, status := old.Update(next, s.cfg.GroupID, RingSpecV1)
+	view, status := old.Update(next, s.cfg.GroupID, s.cfg.RingSpec)
 	var ring *RingView
 	if status == OK && next.Revision < revision && authoritative {
 		status = StaleRoute

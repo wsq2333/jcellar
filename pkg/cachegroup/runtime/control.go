@@ -33,10 +33,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
-	"github.com/wsq2333/jcellar/pkg/cachegroup/mds"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
+	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
+	"github.com/wsq2333/jcellar/pkg/cachegroup/mds"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -299,6 +299,12 @@ type activeLeader interface {
 var serveTiKV = func(context.Context, Config, credentials, mds.Config) error { return cg.Unsupported }
 
 func (c Config) ServeMDS(ctx context.Context) error {
+	if c.TiKVSharded && len(c.PDEndpoints) == 0 {
+		return cg.Invalid
+	}
+	if !c.TiKVSharded && c.RingSpec != "" && c.RingSpec != cg.RingSpecV1 {
+		return cg.Unsupported
+	}
 	k, err := c.credentials()
 	if err != nil {
 		return err

@@ -184,3 +184,30 @@ func TestTiKVFormatFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestTiKVTimingBinding(t *testing.T) {
+	ctx := t.Context()
+	kv := newMemShardedKV()
+	a, _ := newGroup(t, kv)
+	next := a.cfg
+	next.ElectionTimeout += time.Second
+	b, _ := NewShardedStore(kv, next)
+	if _, err := b.Recover(ctx); err != cg.Invalid {
+		t.Fatal(err)
+	}
+	if _, err := b.View(ctx); err != cg.Invalid {
+		t.Fatal(err)
+	}
+	if err := compareAndSwapTiming(ctx, kv, a.cfg, next, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := compareAndSwapTiming(ctx, kv, a.cfg, next, true); err != cg.Invalid {
+		t.Fatal("stale timing update", err)
+	}
+	if _, err := a.RenewAndExpire(ctx); err != cg.Invalid {
+		t.Fatal(err)
+	}
+	if _, err := b.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
