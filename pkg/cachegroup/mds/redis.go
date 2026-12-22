@@ -40,6 +40,7 @@ var errRetry = errors.New("mds: concurrent update")
 type Config struct {
 	GroupID                            string
 	Lease, TakeoverWindow, RetryWindow time.Duration
+	RingSpec                           string // optional; "" defaults to cg.RingSpecV1
 }
 
 // RedisStore is scoped to one group and one MDS process lifetime. The caller

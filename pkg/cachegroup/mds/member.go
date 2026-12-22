@@ -193,7 +193,11 @@ func project(s cg.TopologySnapshot, old, next cg.MemberRecord) (cg.TopologySnaps
 	}
 	s.Revision++
 	s.Members = members
-	v, status := (cg.SnapshotView{}).Update(s, s.GroupID, cg.RingSpecV1)
+	spec := s.RingSpec
+	if spec == "" {
+		spec = cg.RingSpecV1
+	}
+	v, status := (cg.SnapshotView{}).Update(s, s.GroupID, spec)
 	if status != cg.OK {
 		return s, status
 	}

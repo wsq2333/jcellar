@@ -78,7 +78,7 @@ func isolatedRedis(t *testing.T) (*redis.Client, string) {
 
 func openStore(t *testing.T, c *redis.Client) *RedisStore {
 	t.Helper()
-	s, err := NewRedisStore(c, Config{"training", 100 * time.Millisecond, 30 * time.Millisecond, 30 * time.Second})
+	s, err := NewRedisStore(c, Config{GroupID: "training", Lease: 100 * time.Millisecond, TakeoverWindow: 30 * time.Millisecond, RetryWindow: 30 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
