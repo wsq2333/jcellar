@@ -162,6 +162,26 @@ func (c Config) handler(store controlStore) http.Handler {
 			}
 			ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 			defer cancel()
+			if notifier, ok := store.(watchNotifier); watch && ok {
+				for {
+					s, ch, e := notifier.waitState()
+					if e != nil {
+						w.WriteHeader(503)
+						return
+					}
+					if s.Revision > rev {
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(s)
+						return
+					}
+					select {
+					case <-ctx.Done():
+						w.WriteHeader(503)
+						return
+					case <-ch:
+					}
+				}
+			}
 			for {
 				var s cg.TopologySnapshot
 				var e error
@@ -193,7 +213,7 @@ func (c Config) handler(store controlStore) http.Handler {
 				}
 			}
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/member/self":
-			if _, ok := c.Nodes[who]; !ok || parts[1] != "node" || r.URL.Query().Get("group") != c.Group {
+			if _, ok := c.resolveNode(who); !ok || parts[1] != "node" || r.URL.Query().Get("group") != c.Group {
 				w.WriteHeader(403)
 				return
 			}
@@ -208,7 +228,7 @@ func (c Config) handler(store controlStore) http.Handler {
 			}
 			_ = json.NewEncoder(w).Encode(memberState{Generation: m.Generation, Seq: m.RenewSeq, State: m.State, Revision: rev})
 		case r.Method == http.MethodPost && (r.URL.Path == "/v1/member" || r.URL.Path == "/v1/member/lifecycle"):
-			addr, ok := c.Nodes[who]
+			spec, ok := c.resolveNode(who)
 			if parts[1] != "node" || !ok {
 				w.WriteHeader(403)
 				return
@@ -231,7 +251,16 @@ func (c Config) handler(store controlStore) http.Handler {
 			case "renew":
 				err = store.Renew(r.Context(), who, h.Generation, h.Seq)
 			case mds.Register, mds.MarkReady, mds.Drain, mds.Remove:
-				receipt, err = store.Apply(r.Context(), id.String(), mds.Mutation{Operation: h.Operation, NodeID: who, Address: addr, Weight: 1, Generation: h.Generation, RequestID: h.RequestID, Deadline: h.Deadline})
+				receipt, err = store.Apply(r.Context(), id.String(), mds.Mutation{
+					Operation:   h.Operation,
+					NodeID:      who,
+					Address:     spec.Address,
+					Weight:      spec.Weight,
+					FaultDomain: spec.FaultDomain,
+					Generation:  h.Generation,
+					RequestID:   h.RequestID,
+					Deadline:    h.Deadline,
+				})
 			default:
 				w.WriteHeader(400)
 				return
@@ -282,7 +311,10 @@ func (c Config) ServeMDS(ctx context.Context) error {
 			return cg.Invalid
 		}
 	}
-	cfg := mds.Config{GroupID: c.Group, Lease: 15 * time.Second, TakeoverWindow: 6 * time.Second, RetryWindow: 30 * time.Second}
+	cfg, renewInterval, _, err := c.mdsTiming()
+	if err != nil {
+		return err
+	}
 	if len(c.PDEndpoints) > 0 {
 		return serveTiKV(ctx, c, k, cfg)
 	}
@@ -307,9 +339,9 @@ func (c Config) ServeMDS(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return c.serveSingle(ctx, k, leader)
+	return c.serveSingle(ctx, k, leader, renewInterval)
 }
-func (c Config) serveSingle(ctx context.Context, k credentials, l activeLeader) error {
+func (c Config) serveSingle(ctx context.Context, k credentials, l activeLeader, renewInterval time.Duration) error {
 	if c.MetricsListen != "" {
 		registry, metrics := newMetrics()
 		var rev atomic.Uint64
@@ -340,9 +372,15 @@ func (c Config) serveSingle(ctx context.Context, k credentials, l activeLeader) 
 			}
 		}()
 	}
-	return c.serveLeader(ctx, k, l)
+	return c.serveLeader(ctx, k, l, renewInterval)
 }
-func (c Config) serveLeader(ctx context.Context, k credentials, leader activeLeader) error {
+func (c Config) serveLeader(ctx context.Context, k credentials, leader activeLeader, renewInterval time.Duration) error {
+	if renewInterval <= 0 {
+		renewInterval = 2 * time.Second
+	}
+	if _, ok := leader.(watchNotifier); !ok {
+		leader = newWatchLeader(leader)
+	}
 	l, err := net.Listen("tcp", c.Listen)
 	if err != nil {
 		return err
@@ -352,7 +390,7 @@ func (c Config) serveLeader(ctx context.Context, k credentials, leader activeLea
 	server := &http.Server{Handler: c.handler(leader), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 25 * time.Second, IdleTimeout: 30 * time.Second}
 	g, ctx := errgroup.WithContext(ctx)
 	server.BaseContext = func(net.Listener) context.Context { return ctx }
-	g.Go(func() error { return leader.Run(ctx, 2*time.Second) })
+	g.Go(func() error { return leader.Run(ctx, renewInterval) })
 	g.Go(func() error {
 		stop := context.AfterFunc(ctx, func() { _ = server.Close() })
 		defer stop()

@@ -18,6 +18,8 @@ package runtime
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"time"
 
 	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
@@ -32,13 +34,31 @@ type Probe struct {
 	pool     *node.Pool
 	policy   *auth.Policy
 	ring     *cg.RingView
+	ringSpec string
 	layout   cg.VolumeLayout
 	snapshot cg.TopologySnapshot
+}
+
+// ProbeTarget identifies a block and optional explicit target member to inspect.
+type ProbeTarget struct {
+	Key       cg.BlockKey
+	Candidate *cg.RoutingMember
+}
+
+// ProbeResult is the outcome of inspecting one ProbeTarget.
+type ProbeResult struct {
+	Key    cg.BlockKey
+	NodeID string
+	Status cg.Status
 }
 
 func (c Config) NewProbe(ctx context.Context, f *meta.Format) (*Probe, error) {
 	if c.OSSFile != "" {
 		return nil, cg.Denied
+	}
+	spec, err := c.ringSpec()
+	if err != nil {
+		return nil, err
 	}
 	k, err := c.credentials()
 	if err != nil {
@@ -52,7 +72,7 @@ func (c Config) NewProbe(ctx context.Context, f *meta.Format) (*Probe, error) {
 	if err != nil {
 		return nil, err
 	}
-	probe := &Probe{ctl: ctl, policy: p, layout: layout}
+	probe := &Probe{ctl: ctl, policy: p, layout: layout, ringSpec: spec}
 	if probe.pool, err = node.NewPool(p, 16); err != nil {
 		return nil, err
 	}
@@ -61,7 +81,7 @@ func (c Config) NewProbe(ctx context.Context, f *meta.Format) (*Probe, error) {
 		probe.Close()
 		return nil, err
 	}
-	v, status := (cg.SnapshotView{}).Update(s, c.Group, cg.RingSpecV1)
+	v, status := (cg.SnapshotView{}).Update(s, c.Group, spec)
 	if status != cg.OK {
 		probe.Close()
 		return nil, status
@@ -85,8 +105,12 @@ func (p *Probe) Confirm(ctx context.Context) error {
 	if s.Revision != p.Revision() {
 		return cg.SnapshotConflict
 	}
-	old, _ := (cg.SnapshotView{}).Update(p.snapshot, p.ring.GroupID(), cg.RingSpecV1)
-	_, status := old.Update(s, p.ring.GroupID(), cg.RingSpecV1)
+	spec := p.ringSpec
+	if spec == "" {
+		spec = cg.RingSpecV1
+	}
+	old, _ := (cg.SnapshotView{}).Update(p.snapshot, p.ring.GroupID(), spec)
+	_, status := old.Update(s, p.ring.GroupID(), spec)
 	if status != cg.OK {
 		return status
 	}
@@ -109,4 +133,49 @@ func (p *Probe) Inspect(ctx context.Context, key cg.BlockKey, candidate *cg.Rout
 	}
 	_, st := q.Result(p.pool.Call(ctx, m, q))
 	return m.NodeID, st
+}
+
+// InspectMany inspects targets with bounded concurrency and preserves input order.
+func (p *Probe) InspectMany(ctx context.Context, targets []ProbeTarget, concurrency int) []ProbeResult {
+	results := make([]ProbeResult, len(targets))
+	if len(targets) == 0 {
+		return results
+	}
+	if concurrency <= 0 {
+		concurrency = 16
+	}
+	if concurrency > len(targets) {
+		concurrency = len(targets)
+	}
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for range concurrency {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				t := targets[idx]
+				nodeID, st := p.Inspect(ctx, t.Key, t.Candidate)
+				results[idx] = ProbeResult{Key: t.Key, NodeID: nodeID, Status: st}
+			}
+		}()
+	}
+dispatch:
+	for i := range targets {
+		select {
+		case <-ctx.Done():
+			st := cg.Deadline
+			if errors.Is(ctx.Err(), context.Canceled) {
+				st = cg.Canceled
+			}
+			for j := i; j < len(targets); j++ {
+				results[j] = ProbeResult{Key: targets[j].Key, Status: st}
+			}
+			break dispatch
+		case jobs <- i:
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	return results
 }

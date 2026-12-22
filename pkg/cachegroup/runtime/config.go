@@ -37,10 +37,27 @@ import (
 	"github.com/wsq2333/jcellar/pkg/cachegroup/auth"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/auth/volumeconfig"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/client"
+	"github.com/wsq2333/jcellar/pkg/cachegroup/mds"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/node"
 	meta "github.com/wsq2333/jcellar/pkg/adapter/juicefs"
 	"github.com/prometheus/client_golang/prometheus"
 )
+
+// NodeSpec describes a trusted cache node's advertised address and routing metadata.
+type NodeSpec struct {
+	Address     string `json:"Address"`
+	Weight      uint32 `json:"Weight,omitempty"`      // 0 defaults to 1
+	FaultDomain string `json:"FaultDomain,omitempty"` // e.g. "az-a"
+}
+
+// TimingConfig overrides control-plane lease, takeover, retry, and election timeouts.
+type TimingConfig struct {
+	LeaseSeconds           int `json:"LeaseSeconds,omitempty"`           // default 15
+	TakeoverWindowSeconds  int `json:"TakeoverWindowSeconds,omitempty"`  // default 6
+	RetryWindowSeconds     int `json:"RetryWindowSeconds,omitempty"`     // default 30
+	RenewIntervalSeconds   int `json:"RenewIntervalSeconds,omitempty"`   // default 2
+	ElectionTimeoutSeconds int `json:"ElectionTimeoutSeconds,omitempty"` // default Takeover+5
+}
 
 type Config struct {
 	Lifecycle                         *LifecycleConfig
@@ -54,9 +71,80 @@ type Config struct {
 	ControlURL, Listen                string
 	RedisURLFile, FormatFile, OSSFile string
 	Mounts                            []string
-	Nodes                             map[string]string // trusted node ID -> advertised host:port
+	Nodes                             map[string]string   // trusted node ID -> advertised host:port
+	NodeMeta                          map[string]NodeSpec `json:"NodeMeta,omitempty"` // optional; takes precedence over Nodes
+	RingSpec                          string              `json:"RingSpec,omitempty"` // "" defaults to cg.RingSpecV1
+	TiKVSharded                       bool                `json:"TiKVSharded,omitempty"`
+	Timing                            TimingConfig        `json:"Timing,omitempty"`
 	Directory                         string
 	DiskBytes                         int64
+}
+
+func (c Config) resolveNode(id string) (NodeSpec, bool) {
+	if c.NodeMeta != nil {
+		if spec, ok := c.NodeMeta[id]; ok && spec.Address != "" {
+			if spec.Weight == 0 {
+				spec.Weight = 1
+			}
+			return spec, true
+		}
+	}
+	if addr, ok := c.Nodes[id]; ok && addr != "" {
+		return NodeSpec{Address: addr, Weight: 1}, true
+	}
+	return NodeSpec{}, false
+}
+
+func (c Config) ringSpec() (string, error) {
+	switch c.RingSpec {
+	case "":
+		return cg.RingSpecV1, nil
+	case cg.RingSpecV1, cg.RingSpecV2:
+		return c.RingSpec, nil
+	default:
+		return "", cg.Unsupported
+	}
+}
+
+func (c Config) mdsTiming() (mds.Config, time.Duration, time.Duration, error) {
+	spec, err := c.ringSpec()
+	if err != nil {
+		return mds.Config{}, 0, 0, err
+	}
+	t := c.Timing
+	if t.LeaseSeconds < 0 || t.TakeoverWindowSeconds < 0 || t.RetryWindowSeconds < 0 || t.RenewIntervalSeconds < 0 || t.ElectionTimeoutSeconds < 0 {
+		return mds.Config{}, 0, 0, cg.Invalid
+	}
+	lease := 15 * time.Second
+	if t.LeaseSeconds > 0 {
+		lease = time.Duration(t.LeaseSeconds) * time.Second
+	}
+	takeover := 6 * time.Second
+	if t.TakeoverWindowSeconds > 0 {
+		takeover = time.Duration(t.TakeoverWindowSeconds) * time.Second
+	}
+	retry := 30 * time.Second
+	if t.RetryWindowSeconds > 0 {
+		retry = time.Duration(t.RetryWindowSeconds) * time.Second
+	}
+	renew := 2 * time.Second
+	if t.RenewIntervalSeconds > 0 {
+		renew = time.Duration(t.RenewIntervalSeconds) * time.Second
+	}
+	election := takeover + 5*time.Second
+	if t.ElectionTimeoutSeconds > 0 {
+		election = time.Duration(t.ElectionTimeoutSeconds) * time.Second
+	}
+	if renew <= 0 || renew >= lease || renew >= takeover || election <= takeover {
+		return mds.Config{}, 0, 0, cg.Invalid
+	}
+	return mds.Config{
+		GroupID:        c.Group,
+		RingSpec:       spec,
+		Lease:          lease,
+		TakeoverWindow: takeover,
+		RetryWindow:    retry,
+	}, renew, election, nil
 }
 
 func readConfig(path string, dst any) error {

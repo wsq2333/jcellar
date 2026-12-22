@@ -70,7 +70,7 @@ var peerName = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
 
 func newPeerNetwork(c Config) (*peerNetwork, error) {
 	h := c.HA
-	if h == nil || len(h.Peers) != 3 || h.Peers[h.ID] == "" || h.Listen == "" || !peerName.MatchString(c.Group) || !peerName.MatchString(c.Domain) {
+	if h == nil || len(h.Peers) < 1 || h.Peers[h.ID] == "" || h.Listen == "" || !peerName.MatchString(c.Group) || !peerName.MatchString(c.Domain) {
 		return nil, cg.Invalid
 	}
 	k, err := (Config{CertFile: h.CertFile, KeyFile: h.KeyFile, CAFile: h.CAFile}).credentials()
@@ -90,7 +90,11 @@ func newPeerNetwork(c Config) (*peerNetwork, error) {
 		slices.Sort(result)
 		return result
 	}
-	data, err := json.Marshal([]any{c.Domain, c.Group, c.Nodes, sorted(c.Mounts), sorted(c.ProbeMounts), sorted(c.PDEndpoints), h.Peers})
+	digestParts := []any{c.Domain, c.Group, c.Nodes, sorted(c.Mounts), sorted(c.ProbeMounts), sorted(c.PDEndpoints), h.Peers}
+	if len(c.NodeMeta) > 0 || c.RingSpec != "" || c.TiKVSharded {
+		digestParts = append(digestParts, c.NodeMeta, c.RingSpec, c.TiKVSharded)
+	}
+	data, err := json.Marshal(digestParts)
 	if err != nil {
 		return nil, err
 	}
@@ -264,7 +268,7 @@ func (p *peerNetwork) serve(ctx context.Context, identity func() peerIdentity, w
 func (c Config) memberMutation(caller string, h heartbeat) (mds.Mutation, error) {
 	prefix := "spiffe://" + c.Domain + "/node/"
 	id, ok := strings.CutPrefix(caller, prefix)
-	addr, allowed := c.Nodes[id]
+	spec, allowed := c.resolveNode(id)
 	if !ok || !allowed || !peerName.MatchString(id) || h.Group != c.Group || h.Generation == 0 {
 		return mds.Mutation{}, cg.Denied
 	}
@@ -280,7 +284,16 @@ func (c Config) memberMutation(caller string, h heartbeat) (mds.Mutation, error)
 	default:
 		return mds.Mutation{}, cg.Invalid
 	}
-	return mds.Mutation{Operation: h.Operation, NodeID: id, Address: addr, Weight: 1, Generation: h.Generation, RequestID: h.RequestID, Deadline: h.Deadline}, nil
+	return mds.Mutation{
+		Operation:   h.Operation,
+		NodeID:      id,
+		Address:     spec.Address,
+		Weight:      spec.Weight,
+		FaultDomain: spec.FaultDomain,
+		Generation:  h.Generation,
+		RequestID:   h.RequestID,
+		Deadline:    h.Deadline,
+	}, nil
 }
 
 func auditWrite(stage string, id peerIdentity, f forwarded, receipt mds.MutationReceipt, err error) {

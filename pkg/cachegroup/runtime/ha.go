@@ -33,27 +33,48 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+type haLeader interface {
+	controlStore
+	Term() uint64
+	Run(context.Context, time.Duration) error
+}
+
+type haStore interface {
+	InstanceID() string
+	View(context.Context) (mds.CommittedView, error)
+	Snapshot(context.Context) (cg.TopologySnapshot, error)
+	Member(context.Context, string) (cg.MemberRecord, uint64, error)
+	Initialize(context.Context) (haLeader, error)
+	Recover(context.Context) (haLeader, error)
+}
+
 type replica struct {
-	*mds.TiKVStore
-	peers     *peerNetwork
-	cfg       Config
-	leader    atomic.Pointer[mds.TiKVLeader]
-	view      atomic.Pointer[mds.CommittedView]
-	confirmed atomic.Pointer[time.Time]
+	haStore
+	peers           *peerNetwork
+	cfg             Config
+	hub             *watchHub
+	electionTimeout time.Duration
+	leader          atomic.Pointer[haLeader]
+	view            atomic.Pointer[mds.CommittedView]
+	confirmed       atomic.Pointer[time.Time]
 }
 
 func (r *replica) identity() peerIdentity {
 	id := peerIdentity{ID: r.cfg.HA.ID, Instance: r.InstanceID(), Digest: r.peers.digest}
 	if l := r.leader.Load(); l != nil {
-		id.Term = l.Term()
+		id.Term = (*l).Term()
 	}
 	return id
 }
 
 func (r *replica) runElection(ctx context.Context, interval time.Duration) error {
 	bootstrap := r.cfg.HA.Bootstrap
+	timeout := r.electionTimeout
+	if timeout <= 0 {
+		timeout = 11 * time.Second
+	}
 	for ctx.Err() == nil {
-		var leader *mds.TiKVLeader
+		var leader haLeader
 		var err error
 		if bootstrap {
 			attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -64,15 +85,16 @@ func (r *replica) runElection(ctx context.Context, interval time.Duration) error
 			}
 		} else {
 			// Bound a single election round, including the full takeover window.
-			attempt, cancel := context.WithTimeout(ctx, 11*time.Second)
+			attempt, cancel := context.WithTimeout(ctx, timeout)
 			leader, err = r.Recover(attempt)
 			cancel()
 		}
 		if err == nil {
-			r.leader.Store(leader)
+			lp := leader
+			r.leader.Store(&lp)
 			log.Printf("cachegroup acquired instance=%q term=%d", r.InstanceID(), leader.Term())
 			err = leader.Run(ctx, interval)
-			r.leader.CompareAndSwap(leader, nil)
+			r.leader.CompareAndSwap(&lp, nil)
 			log.Printf("cachegroup relinquished instance=%q term=%d", r.InstanceID(), leader.Term())
 		}
 		if errors.Is(err, mds.ErrCorrupt) || errors.Is(err, cg.Invalid) {
@@ -100,15 +122,18 @@ func (r *replica) Run(ctx context.Context, interval time.Duration) error {
 			stop()
 			if err == nil {
 				old := r.view.Load()
-				if old == nil || old.Snapshot.Revision != v.Snapshot.Revision || old.Leader.Term != v.Leader.Term {
+				changed := old == nil || old.Snapshot.Revision != v.Snapshot.Revision || old.Leader.Term != v.Leader.Term
+				if changed {
 					data, _ := json.Marshal(v.Snapshot)
 					log.Printf("cachegroup committed replica=%q term=%d revision=%d digest=%x", r.cfg.HA.ID, v.Leader.Term, v.Snapshot.Revision, sha256.Sum256(data))
 				}
 				r.view.Store(&v)
 				now := time.Now()
 				r.confirmed.Store(&now)
+				r.hub.publish(v.Snapshot)
 			} else {
 				r.confirmed.Store(nil)
+				r.hub.setError(cg.Unavailable)
 			}
 			select {
 			case <-ctx.Done():
@@ -120,7 +145,8 @@ func (r *replica) Run(ctx context.Context, interval time.Duration) error {
 	return g.Wait()
 }
 
-// Watch shares a single confirmed poll. Fetch uses TiKVStore.Snapshot directly.
+// Watch shares a single confirmed poll and wakes via watchHub.
+// Fetch uses the backing store's Snapshot directly.
 func (r *replica) watched() (cg.TopologySnapshot, error) {
 	last := r.confirmed.Load()
 	v := r.view.Load()
@@ -130,13 +156,22 @@ func (r *replica) watched() (cg.TopologySnapshot, error) {
 	return v.Snapshot, nil
 }
 
+func (r *replica) waitState() (cg.TopologySnapshot, <-chan struct{}, error) {
+	last := r.confirmed.Load()
+	if last == nil || time.Since(*last) > 2*time.Second {
+		return cg.TopologySnapshot{}, nil, cg.Unavailable
+	}
+	return r.hub.waitState()
+}
+
 func (r *replica) ready() bool { _, err := r.watched(); return err == nil }
 func (r *replica) commit(ctx context.Context, f forwarded) (mds.MutationReceipt, error) {
 	var receipt mds.MutationReceipt
-	l := r.leader.Load()
-	if l == nil || f.Target.Instance != r.InstanceID() || f.Target.Term != l.Term() || f.Target.Digest != r.peers.digest {
+	lp := r.leader.Load()
+	if lp == nil || f.Target.Instance != r.InstanceID() || f.Target.Term != (*lp).Term() || f.Target.Digest != r.peers.digest {
 		return receipt, mds.ErrFenced
 	}
+	l := *lp
 	m, err := r.cfg.memberMutation(f.Caller, f.Request)
 	if err != nil {
 		return receipt, err
@@ -145,6 +180,13 @@ func (r *replica) commit(ctx context.Context, f forwarded) (mds.MutationReceipt,
 		err = l.Renew(ctx, m.NodeID, m.Generation, f.Request.Seq)
 	} else {
 		receipt, err = l.Apply(ctx, f.Caller, m)
+		if err == nil {
+			if cur, ok := r.hub.latest(); !ok || receipt.Revision > cur.Revision {
+				if snap, snapErr := l.Snapshot(ctx); snapErr == nil {
+					r.hub.publish(snap)
+				}
+			}
+		}
 	}
 	auditWrite("commit", f.Target, f, receipt, err)
 	return receipt, err
@@ -192,12 +234,12 @@ func (r *replica) Apply(ctx context.Context, caller string, m mds.Mutation) (mds
 	return r.route(ctx, caller, h)
 }
 
-func (c Config) serveReplica(ctx context.Context, k credentials, store *mds.TiKVStore) error {
+func (c Config) serveReplica(ctx context.Context, k credentials, store haStore, renewInterval, electionTimeout time.Duration) error {
 	peers, err := newPeerNetwork(c)
 	if err != nil {
 		return err
 	}
-	r := &replica{TiKVStore: store, peers: peers, cfg: c}
+	r := &replica{haStore: store, peers: peers, cfg: c, hub: newWatchHub(), electionTimeout: electionTimeout}
 	reg, metrics := newMetrics()
 	metrics.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "mds_leader_term", Help: "Local active leader term, zero on followers."}, func() float64 { return float64(r.identity().Term) }),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "revision", Help: "Last confirmed Ready projection."}, func() float64 {
@@ -211,5 +253,5 @@ func (c Config) serveReplica(ctx context.Context, k credentials, store *mds.TiKV
 		return err
 	}
 	defer closeMetrics()
-	return c.serveLeader(ctx, k, r)
+	return c.serveLeader(ctx, k, r, renewInterval)
 }
