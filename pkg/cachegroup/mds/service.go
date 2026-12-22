@@ -18,7 +18,6 @@ package mds
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -28,8 +27,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
-	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 	"github.com/redis/go-redis/v9"
+	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 )
 
 // Service holds a writer fence for one group. All authoritative state is in Redis.
@@ -108,25 +107,24 @@ func (s *Service) apply(ctx context.Context, caller string, m Mutation, observed
 		return MutationReceipt{}, cg.Invalid
 	}
 	m.Deadline = m.Deadline.UTC().Truncate(time.Millisecond)
-	intent, err := json.Marshal(struct {
-		Caller string
-		Mutation
-		Observed uint64
-	}{caller, m, observed})
+	sum, legacy, err := receiptDigests(caller, m, &observed)
 	if err != nil {
-		return MutationReceipt{}, cg.Invalid
+		return MutationReceipt{}, err
 	}
-	sum := sha256.Sum256(intent)
 	digest := hex.EncodeToString(sum[:])
+	var oldDigest string
+	if legacy != nil {
+		oldDigest = hex.EncodeToString(legacy[:])
+	}
 	for {
-		result, err := s.commitMutation(ctx, caller, m, digest, observed)
+		result, err := s.commitMutation(ctx, caller, m, digest, oldDigest, observed)
 		if !errors.Is(err, errRetry) {
 			return result, err
 		}
 	}
 }
 
-func (s *Service) commitMutation(ctx context.Context, caller string, m Mutation, digest string, observed uint64) (MutationReceipt, error) {
+func (s *Service) commitMutation(ctx context.Context, caller string, m Mutation, digest, oldDigest string, observed uint64) (MutationReceipt, error) {
 	var result MutationReceipt
 	raw, err := s.client.Get(ctx, s.prefix+":snapshot").Result()
 	if errors.Is(err, redis.Nil) {
@@ -178,7 +176,7 @@ func (s *Service) commitMutation(ctx context.Context, caller string, m Mutation,
 	// Even a local rejection goes through the fence and receipt lookup: a
 	// previous success may have made this request's preconditions stale.
 	reply, err := s.run(ctx, m.RequestID, "mutate", s.instance, s.term, m.Deadline.UnixMilli(), s.cfg.RetryWindow.Milliseconds(),
-		digest, m.NodeID, memberRaw, raw, code, payload, stamp, newSnapshot, encoded, earliest)
+		digest, m.NodeID, memberRaw, raw, code, payload, stamp, newSnapshot, encoded, earliest, oldDigest)
 	if err != nil {
 		return result, err
 	}

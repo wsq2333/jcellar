@@ -19,19 +19,22 @@ package mds
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 	"github.com/redis/go-redis/v9"
+	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 )
 
 func clientAt(t *testing.T, socket string) *redis.Client {
@@ -445,4 +448,84 @@ func TestRedisRejectAddress(t *testing.T) {
 	}
 	apply(t, s, request("a", Register), 1)
 	apply(t, s, request("a", MarkReady), 2)
+}
+
+// Independent JSON fixtures for the two receipt formats. Only the deadline
+// varies so the integration tests can replay inside the actual lease window.
+func readyDigest(deadline time.Time, redisBackend, legacy bool) [32]byte {
+	domain := `,"FaultDomain":""`
+	if legacy {
+		domain = ""
+	}
+	observed := ""
+	if redisBackend {
+		observed = `,"Observed":0`
+	}
+	raw := fmt.Sprintf(`{"Caller":"node","RequestID":"ready","NodeID":"node","Operation":"ready","Generation":1,"ExpectedRevision":1,"Address":"localhost:9000"%s,"Weight":1,"Deadline":%q%s}`, domain, deadline.UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano), observed)
+	return sha256.Sum256([]byte(raw))
+}
+
+func TestRedisReceiptFormats(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%v", legacy), func(t *testing.T) {
+			ctx := t.Context()
+			client, _ := isolatedRedis(t)
+			first := startGroup(t, client)
+			m := Mutation{RequestID: "register", NodeID: "node", Generation: 1, Address: "localhost:9000", Weight: 1, Operation: Register, Deadline: time.Now().Add(20 * time.Second)}
+			if _, err := first.Apply(ctx, "node", m); err != nil {
+				t.Fatal(err)
+			}
+			m.RequestID, m.Operation, m.ExpectedRevision = "ready", MarkReady, 1
+			want, err := first.Apply(ctx, "node", m)
+			if err != nil || want.Revision != 2 {
+				t.Fatal(want, err)
+			}
+			key := first.prefix + ":req:" + m.RequestID
+			raw, err := client.Get(ctx, key).Result()
+			parts := strings.SplitN(raw, "\n", 3)
+			current := readyDigest(m.Deadline, true, false)
+			if err != nil || len(parts) != 3 || parts[0] != "1" || parts[1] != hex.EncodeToString(current[:]) {
+				t.Fatal("wrong current receipt", raw, err)
+			}
+			if legacy {
+				old := readyDigest(m.Deadline, true, true)
+				parts[1] = hex.EncodeToString(old[:])
+				raw = strings.Join(parts, "\n")
+				if err := client.Set(ctx, key, raw, redis.KeepTTL).Err(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := client.PTTL(ctx, key).Val()
+			time.Sleep(first.cfg.Lease + 5*time.Millisecond)
+			next, err := openStore(t, client).Recover(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := first.Apply(ctx, "node", m); !errors.Is(err, ErrFenced) {
+				t.Fatal("stale leader", err)
+			}
+			if got, err := next.Apply(ctx, "node", m); err != nil || want != got {
+				t.Fatal("lost receipt", got, err)
+			}
+			if _, err := next.Apply(ctx, "other", m); !errors.Is(err, ErrConflict) {
+				t.Fatal("caller", err)
+			}
+			if _, err := next.apply(ctx, "node", m, 1); !errors.Is(err, ErrConflict) {
+				t.Fatal("observed", err)
+			}
+			m.FaultDomain = "rack-b"
+			if _, err := next.Apply(ctx, "node", m); !errors.Is(err, ErrConflict) {
+				t.Fatal("domain", err)
+			}
+			if got, err := next.Snapshot(ctx); err != nil || got.Revision != want.Revision {
+				t.Fatal(got, err)
+			}
+			if got, err := client.Get(ctx, key).Result(); err != nil || got != raw {
+				t.Fatal("receipt rewritten", err)
+			}
+			if after := client.PTTL(ctx, key).Val(); after <= 0 || after >= before {
+				t.Fatal(before, after)
+			}
+		})
+	}
 }

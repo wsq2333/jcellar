@@ -28,11 +28,16 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 	"github.com/tikv/client-go/v2/txnkv"
+	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 )
 
 func TestTiKVTakeoverReplay(t *testing.T) {
+	t.Run("current", func(t *testing.T) { testTiKVTakeoverReplay(t, false) })
+	t.Run("legacy", func(t *testing.T) { testTiKVTakeoverReplay(t, true) })
+}
+
+func testTiKVTakeoverReplay(t *testing.T, legacy bool) {
 	pd := os.Getenv("JUICEFS_T09_PD")
 	if pd == "" {
 		t.Skip("set JUICEFS_T09_PD to disposable PD endpoints")
@@ -71,6 +76,20 @@ func TestTiKVTakeoverReplay(t *testing.T) {
 	if err != nil || receipt.Revision != 2 {
 		t.Fatal(receipt, err)
 	}
+	var stored storedReceipt
+	if err := stores[0].txn(ctx, false, legacy, func(g *groupState, _ time.Time) error {
+		stored = g.Receipts[req.RequestID]
+		if stored.Digest != readyDigest(req.Deadline, false, false) {
+			return ErrCorrupt
+		}
+		if legacy {
+			stored.Digest = readyDigest(req.Deadline, false, true)
+			g.Receipts[req.RequestID] = stored
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	original, err := first.Snapshot(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -94,7 +113,28 @@ func TestTiKVTakeoverReplay(t *testing.T) {
 		if got != receipt || err != nil {
 			t.Fatal("lost acknowledgement", got, err)
 		}
+		if _, err := leader.Apply(ctx, "other", req); !errors.Is(err, ErrConflict) {
+			t.Fatal("caller", err)
+		}
 		other := req
+		other.FaultDomain = "rack-b"
+		if _, err := leader.Apply(ctx, "node", other); !errors.Is(err, ErrConflict) {
+			t.Fatal("domain", err)
+		}
+		other = req
+		other.Deadline = time.Now().Add(-time.Minute)
+		if _, err := leader.Apply(ctx, "node", other); !errors.Is(err, ErrExpired) {
+			t.Fatal("deadline", err)
+		}
+		if err := s.txn(ctx, false, false, func(g *groupState, _ time.Time) error {
+			if g.Receipts[req.RequestID] != stored {
+				return ErrCorrupt
+			}
+			return nil
+		}); err != nil {
+			t.Fatal("receipt rewritten", err)
+		}
+		other = req
 		other.Generation++
 		if _, err := leader.Apply(ctx, "node", other); !errors.Is(err, ErrConflict) {
 			t.Fatal("different intent", err)

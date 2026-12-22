@@ -47,7 +47,8 @@ if op == 'renew' then
     return {'ok'}
 end
 -- deadline, window, digest, node, old member, old snapshot, decision,
--- replacement member, preserved renewal time, new snapshot, result, expireAfter.
+-- replacement member, preserved renewal time, new snapshot, result, expireAfter,
+-- optional pre-FaultDomain digest (read compatibility only).
 local now = now_ms()
 local ttl = tonumber(ARGV[4]) - now
 if ttl <= 0 or ttl > tonumber(ARGV[5]) then return {'expired'} end
@@ -55,7 +56,12 @@ local stored = redis.call('get', receipt)
 local prefix = '1\n' .. ARGV[6] .. '\n'
 if stored then
     if string.sub(stored, 1, 2) ~= '1\n' then return {'corrupt'} end
-    if string.sub(stored, 1, #prefix) ~= prefix then return {'conflict'} end
+    local actual = string.sub(stored, 1, #prefix)
+    if actual ~= prefix then
+        if not ARGV[16] or ARGV[16] == '' or actual ~= ('1\n' .. ARGV[16] .. '\n') then
+            return {'conflict'}
+        end
+    end
     return {'ok', string.sub(stored, #prefix + 1)}
 end
 local current = redis.call('get', snapshot)

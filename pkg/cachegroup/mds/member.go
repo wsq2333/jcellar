@@ -18,6 +18,7 @@
 package mds
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -58,6 +59,40 @@ type Mutation struct {
 	FaultDomain                  string
 	Weight                       uint32
 	Deadline                     time.Time
+}
+
+// receiptDigests keeps the on-disk intent encoding stable. Redis includes
+// Observed even when it is zero. TiKV has never included it.
+func receiptDigests(caller string, m Mutation, observed *uint64) ([32]byte, *[32]byte, error) {
+	raw, err := json.Marshal(struct {
+		Caller string
+		Mutation
+		Observed *uint64 `json:",omitempty"`
+	}{caller, m, observed})
+	if err != nil {
+		return [32]byte{}, nil, cg.Invalid
+	}
+	current := sha256.Sum256(raw)
+	if m.FaultDomain != "" {
+		return current, nil, nil
+	}
+
+	// b396d58 predates FaultDomain. Preserve the exact field order and
+	// only accept this encoding on reads of an empty-domain mutation.
+	raw, err = json.Marshal(struct {
+		Caller, RequestID, NodeID    string
+		Operation                    Operation
+		Generation, ExpectedRevision uint64
+		Address                      string
+		Weight                       uint32
+		Deadline                     time.Time
+		Observed                     *uint64 `json:",omitempty"`
+	}{caller, m.RequestID, m.NodeID, m.Operation, m.Generation, m.ExpectedRevision, m.Address, m.Weight, m.Deadline, observed})
+	if err != nil {
+		return [32]byte{}, nil, cg.Invalid
+	}
+	legacy := sha256.Sum256(raw)
+	return current, &legacy, nil
 }
 
 type MutationReceipt struct {

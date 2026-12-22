@@ -20,7 +20,6 @@ package mds
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -30,10 +29,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
-	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 	kvErr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/txnkv"
+	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 )
 
 // TiKVStore is one MDS process identity. The caller owns the TiKV client.
@@ -292,20 +291,16 @@ func (l *TiKVLeader) Apply(ctx context.Context, caller string, m Mutation) (Muta
 		return result, cg.Invalid
 	}
 	m.Deadline = m.Deadline.UTC().Truncate(time.Millisecond)
-	raw, err := json.Marshal(struct {
-		Caller string
-		Mutation
-	}{caller, m})
+	digest, legacy, err := receiptDigests(caller, m, nil)
 	if err != nil {
-		return result, cg.Invalid
+		return result, err
 	}
-	digest := sha256.Sum256(raw)
 	err = l.update(ctx, func(g *groupState, now time.Time) error {
 		if !m.Deadline.After(now) || m.Deadline.Sub(now) > l.cfg.RetryWindow {
 			return ErrExpired
 		}
 		if r, ok := g.Receipts[m.RequestID]; ok {
-			if r.Digest != digest {
+			if r.Digest != digest && (legacy == nil || r.Digest != *legacy) {
 				return ErrConflict
 			}
 			result = r.Receipt
