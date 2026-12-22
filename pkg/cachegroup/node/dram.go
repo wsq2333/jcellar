@@ -187,21 +187,61 @@ func (c *DRAMCache) Put(id string, data []byte) bool {
 	return c.putOwned(id, copied)
 }
 
+func (c *DRAMCache) tryReserve(n int64) bool {
+	for {
+		cur := c.used.Load()
+		if cur+n > c.limit {
+			return false
+		}
+		if c.used.CompareAndSwap(cur, cur+n) {
+			return true
+		}
+	}
+}
+
 func (c *DRAMCache) putOwned(id string, data []byte) bool {
 	size := int64(len(data))
 	idx := shardIndex(id)
 	s := &c.shards[idx]
 	now := time.Now().UnixNano()
 
-	// Evict from target shard first, then neighbors if global capacity is full.
+	// Fast path: replacing an existing entry with same/smaller size never needs eviction.
+	s.mu.Lock()
+	if old := s.entries[id]; old != nil {
+		if size <= old.size {
+			s.ev.remove(id)
+			e := &DRAMEntry{id: id, data: data, size: size, parent: c}
+			e.refs.Store(1)
+			s.entries[id] = e
+			s.ev.insert(id, size, now)
+			c.used.Add(size - old.size)
+			old.dropCacheRef()
+			s.mu.Unlock()
+			return true
+		}
+		s.ev.remove(id)
+		delete(s.entries, id)
+		c.used.Add(-old.size)
+		old.dropCacheRef()
+	}
+	s.mu.Unlock()
+
+	// Atomically reserve quota via CAS before publishing so concurrent cross-shard
+	// Puts can never push c.used above c.limit (strict I11).
+	reserved := false
 	for attempt := range dramShards {
-		if c.used.Load()+size <= c.limit {
+		if c.tryReserve(size) {
+			reserved = true
 			break
 		}
 		target := &c.shards[(idx+attempt)%dramShards]
 		c.evictFromShard(target, size)
+		if c.tryReserve(size) {
+			reserved = true
+			break
+		}
 	}
-	if c.used.Load()+size > c.limit {
+	if !reserved {
 		return false
 	}
 
@@ -216,7 +256,6 @@ func (c *DRAMCache) putOwned(id string, data []byte) bool {
 	e.refs.Store(1)
 	s.entries[id] = e
 	s.ev.insert(id, size, now)
-	c.used.Add(size)
 	s.mu.Unlock()
 	return true
 }

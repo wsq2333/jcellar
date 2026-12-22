@@ -162,3 +162,56 @@ func TestDRAMConcurrentRaceAndOldestAge(t *testing.T) {
 		t.Fatalf("unexpected final state: %+v", st)
 	}
 }
+
+func TestDRAMConcurrentQuotaNeverExceedsLimit(t *testing.T) {
+	const limit = 8 << 10 // 8 KiB
+	c, err := NewDRAMCache(limit, 4<<10, "sieve")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	var violation atomicBool
+	for g := range 16 {
+		wg.Add(1)
+		go func(gid int) {
+			defer wg.Done()
+			buf := make([]byte, 1024)
+			for i := range 300 {
+				c.Put(fmt.Sprintf("shard-%d-key-%d", gid, i), buf)
+				if u := c.used.Load(); u > limit || u < 0 {
+					violation.set()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if violation.isSet() {
+		t.Fatalf("DRAMCache quota violated during concurrent cross-shard Puts (final used=%d limit=%d)", c.used.Load(), limit)
+	}
+	if st := c.Stats(); st.UsedBytes > limit || st.UsedBytes < 0 {
+		t.Fatalf("invalid final used bytes: %+v", st)
+	}
+}
+
+func TestDRAMOverwriteSameKeyNoExtraEviction(t *testing.T) {
+	c, err := NewDRAMCache(2048, 2048, "lru")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := bytes.Repeat([]byte("X"), 1024)
+	if !c.Put("k1", buf) || !c.Put("k2", buf) {
+		t.Fatal("initial puts failed")
+	}
+	before := c.Stats().Evictions
+	if !c.Put("k1", buf) {
+		t.Fatal("same-size overwrite failed")
+	}
+	if st := c.Stats(); st.Evictions != before || st.UsedBytes != 2048 {
+		t.Fatalf("same-size overwrite caused extra eviction: before=%d after=%+v", before, st)
+	}
+}
+
+type atomicBool struct{ mu sync.Mutex; v bool }
+
+func (a *atomicBool) set()        { a.mu.Lock(); a.v = true; a.mu.Unlock() }
+func (a *atomicBool) isSet() bool { a.mu.Lock(); defer a.mu.Unlock(); return a.v }
