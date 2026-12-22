@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -58,8 +59,9 @@ func (m *memShardedKV) IsNotFound(err error) bool      { return errors.Is(err, e
 func (m *memShardedKV) IsWriteConflict(err error) bool { return errors.Is(err, errMemConflict) }
 
 func (m *memShardedKV) Begin() (ShardedTxn, error) {
-	m.txns.Add(1)
+	ts := m.txns.Add(1)
 	m.mu.Lock()
+	snapshot := maps.Clone(m.data)
 	snapVer := m.seq
 	now := m.nowFn()
 	m.mu.Unlock()
@@ -67,7 +69,8 @@ func (m *memShardedKV) Begin() (ShardedTxn, error) {
 		kv:       m,
 		startVer: snapVer,
 		now:      now,
-		reads:    make(map[string]uint64),
+		snapshot: snapshot,
+		ts:       uint64(ts),
 		writes:   make(map[string][]byte),
 		deletes:  make(map[string]bool),
 	}, nil
@@ -77,12 +80,16 @@ type memShardedTxn struct {
 	kv       *memShardedKV
 	startVer uint64
 	now      time.Time
-	reads    map[string]uint64
+	snapshot map[string][]byte
+	ts       uint64
 	writes   map[string][]byte
 	deletes  map[string]bool
 }
 
-func (t *memShardedTxn) Now() time.Time { return t.now }
+func (t *memShardedTxn) StartTS() uint64 { return t.ts }
+func (t *memShardedTxn) Now() time.Time  { return t.now }
+
+func (t *memShardedTxn) Prefetch(ctx context.Context, keys ...[]byte) error { return ctx.Err() }
 
 func (t *memShardedTxn) Get(_ context.Context, key []byte) ([]byte, error) {
 	ks := string(key)
@@ -92,10 +99,7 @@ func (t *memShardedTxn) Get(_ context.Context, key []byte) ([]byte, error) {
 	if v, ok := t.writes[ks]; ok {
 		return slices.Clone(v), nil
 	}
-	t.kv.mu.Lock()
-	defer t.kv.mu.Unlock()
-	t.reads[ks] = t.kv.ver[ks]
-	v, ok := t.kv.data[ks]
+	v, ok := t.snapshot[ks]
 	if !ok {
 		return nil, errMemNotFound
 	}
@@ -117,12 +121,9 @@ func (t *memShardedTxn) Delete(key []byte) error {
 }
 
 func (t *memShardedTxn) ScanPrefix(_ context.Context, prefix []byte) ([][2][]byte, error) {
-	t.kv.mu.Lock()
-	defer t.kv.mu.Unlock()
 	var out [][2][]byte
-	for k, v := range t.kv.data {
+	for k, v := range t.snapshot {
 		if bytes.HasPrefix([]byte(k), prefix) {
-			t.reads[k] = t.kv.ver[k]
 			out = append(out, [2][]byte{[]byte(k), slices.Clone(v)})
 		}
 	}
@@ -132,13 +133,7 @@ func (t *memShardedTxn) ScanPrefix(_ context.Context, prefix []byte) ([][2][]byt
 func (t *memShardedTxn) Commit(_ context.Context) error {
 	t.kv.mu.Lock()
 	defer t.kv.mu.Unlock()
-	// Check read-set + write-set conflicts identically to optimistic TiKV.
-	for k, rv := range t.reads {
-		if t.kv.ver[k] != rv {
-			t.kv.conflicts.Add(1)
-			return errMemConflict
-		}
-	}
+	// SI does not validate ordinary reads at commit.
 	for k := range t.writes {
 		if t.kv.ver[k] > t.startVer {
 			t.kv.conflicts.Add(1)
@@ -191,14 +186,14 @@ func TestTiKVSharded100NodeConcurrentRenewZeroConflict(t *testing.T) {
 	for i := range nodes {
 		id := fmt.Sprintf("n-%03d", i)
 		_, err = leader.Apply(ctx, "spiffe://train/node/"+id, Mutation{
-			RequestID:  "reg-" + id,
-			NodeID:     id,
-			Operation:  Register,
-			Generation: 1,
-			Address:    fmt.Sprintf("10.0.0.%d:9444", i+1),
-			Weight:     uint32(i%4 + 1),
+			RequestID:   "reg-" + id,
+			NodeID:      id,
+			Operation:   Register,
+			Generation:  1,
+			Address:     fmt.Sprintf("10.0.0.%d:9444", i+1),
+			Weight:      uint32(i%4 + 1),
 			FaultDomain: fmt.Sprintf("az-%c", 'a'+i%3),
-			Deadline:   now.Add(10 * time.Second),
+			Deadline:    now.Add(10 * time.Second),
 		})
 		if err != nil {
 			t.Fatal(err)

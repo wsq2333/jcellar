@@ -28,8 +28,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
-	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 	"github.com/redis/go-redis/v9"
+	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 )
 
 //go:embed commit.lua
@@ -187,6 +187,7 @@ type LeaderRecord struct {
 	InstanceID     string
 	Term, RenewSeq uint64
 	Since          time.Time
+	Frozen         bool `json:",omitempty"`
 }
 
 func (s *RedisStore) leader(ctx context.Context) (LeaderRecord, error) {
@@ -200,7 +201,7 @@ func (s *RedisStore) leader(ctx context.Context) (LeaderRecord, error) {
 	if e1 != nil || e2 != nil || e3 != nil || term == 0 || seq == 0 || since <= 0 || out[0] == "" {
 		return LeaderRecord{}, ErrCorrupt
 	}
-	return LeaderRecord{out[0], term, seq, time.UnixMilli(since).UTC()}, nil
+	return LeaderRecord{InstanceID: out[0], Term: term, RenewSeq: seq, Since: time.UnixMilli(since).UTC()}, nil
 }
 
 func (s *RedisStore) attach(ctx context.Context) (*Service, error) {

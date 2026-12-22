@@ -27,9 +27,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/mds"
-	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -205,7 +205,7 @@ func (r *replica) route(ctx context.Context, caller string, h heartbeat) (mds.Mu
 	if err != nil {
 		return receipt, err
 	}
-	if v.Leader.InstanceID == r.InstanceID() {
+	if v.Leader.Frozen || v.Leader.InstanceID == r.InstanceID() {
 		return receipt, cg.Unavailable
 	}
 	f.Target, err = r.peers.discover(ctx, v.Leader)

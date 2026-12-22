@@ -117,7 +117,7 @@ func (s *TiKVStore) txn(ctx context.Context, init, write bool, f func(*groupStat
 				_ = tx.Rollback()
 				return ErrUninitialized
 			}
-			g = groupState{Version: 1, Revision: 1, Leader: LeaderRecord{s.instance, 1, 1, now}, Members: map[string]cg.MemberRecord{}, Receipts: map[string]storedReceipt{}}
+			g = groupState{Version: 1, Revision: 1, Leader: LeaderRecord{InstanceID: s.instance, Term: 1, RenewSeq: 1, Since: now}, Members: map[string]cg.MemberRecord{}, Receipts: map[string]storedReceipt{}}
 		case err != nil:
 			_ = tx.Rollback()
 			return err
@@ -239,7 +239,7 @@ func (s *TiKVStore) Recover(ctx context.Context) (*TiKVLeader, error) {
 			if g.Leader != old {
 				return errRetry
 			}
-			g.Leader = LeaderRecord{s.instance, old.Term + 1, 1, now}
+			g.Leader = LeaderRecord{InstanceID: s.instance, Term: old.Term + 1, RenewSeq: 1, Since: now}
 			return nil
 		})
 		if errors.Is(err, errRetry) {

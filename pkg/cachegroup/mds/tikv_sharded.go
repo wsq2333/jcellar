@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"math/rand/v2"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -43,8 +44,11 @@ type ShardedKV interface {
 	IsWriteConflict(error) bool
 }
 
-// ShardedTxn represents one optimistic/pessimistic KV transaction.
+// ShardedTxn represents one optimistic snapshot-isolated KV transaction.
 type ShardedTxn interface {
+	StartTS() uint64
+	// Prefetch may populate the transaction's snapshot cache for subsequent Gets.
+	Prefetch(ctx context.Context, keys ...[]byte) error
 	Now() time.Time
 	Get(ctx context.Context, key []byte) ([]byte, error)
 	Set(key, value []byte) error
@@ -68,11 +72,13 @@ type shardedStoredReceipt struct {
 }
 
 // TiKVShardedStore splits group state across disjoint prefix keys so concurrent
-// node heartbeats touch independent keys (fixing B9):
-//   <prefix>/meta/leader
-//   <prefix>/meta/snapshot
-//   <prefix>/member/<nodeID>
-//   <prefix>/receipt/<reqID>
+// node heartbeats touch independent member and fence keys:
+//
+//	<prefix>/meta/leader
+//	<prefix>/meta/snapshot
+//	<prefix>/member/<nodeID>
+//	<prefix>/receipt/<reqID>
+//	<prefix>/fence/000..129
 type TiKVShardedStore struct {
 	kv           ShardedKV
 	cfg          Config
@@ -83,6 +89,7 @@ type TiKVShardedStore struct {
 	snapshotKey  []byte
 	memberPrefix []byte
 	receiptPfx   []byte
+	slots        chan int
 }
 
 // TiKVShardedLeader holds the active term fence for one MDS process.
@@ -110,7 +117,12 @@ func NewShardedStore(kv ShardedKV, cfg Config) (*TiKVShardedStore, error) {
 		return nil, cg.Unsupported
 	}
 	pfx := shardedKeyPrefix + base64.RawURLEncoding.EncodeToString([]byte(cfg.GroupID)) + "/"
+	slots := make(chan int, renewSlots)
+	for i := 1; i <= renewSlots; i++ {
+		slots <- i
+	}
 	return &TiKVShardedStore{
+		slots:        slots,
 		kv:           kv,
 		cfg:          cfg,
 		ringSpec:     spec,
@@ -134,23 +146,42 @@ func (s *TiKVShardedStore) receiptKey(reqID string) []byte {
 func (s *TiKVShardedStore) InstanceID() string { return s.instance }
 func (l *TiKVShardedLeader) Term() uint64      { return l.term }
 
-func (s *TiKVShardedStore) runTxn(ctx context.Context, write bool, f func(ShardedTxn, time.Time) error) error {
-	for ctx.Err() == nil {
-		tx, err := s.kv.Begin()
+func runTiKVTxn(ctx context.Context, kv ShardedKV, write bool, f func(ShardedTxn, time.Time) error) error {
+	for delay := time.Millisecond; ctx.Err() == nil; delay = min(50*time.Millisecond, delay*2) {
+		tx, err := kv.Begin()
 		if err != nil {
 			return err
 		}
 		now := tx.Now().UTC().Truncate(time.Millisecond)
-		if err = f(tx, now); err != nil || !write {
+		if err = f(tx, now); err == nil {
+			err = ctx.Err()
+		}
+		if err != nil || !write {
 			_ = tx.Rollback()
 			return err
 		}
 		err = tx.Commit(ctx)
-		if !s.kv.IsWriteConflict(err) {
+		if !kv.IsWriteConflict(err) {
 			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay/2 + rand.N(delay/2)):
 		}
 	}
 	return ctx.Err()
+}
+
+func (s *TiKVShardedStore) runTxn(ctx context.Context, write bool, f func(ShardedTxn, time.Time) error, prefetch ...[]byte) error {
+	return runTiKVTxn(ctx, s.kv, write, func(tx ShardedTxn, now time.Time) error {
+		if len(prefetch) > 0 {
+			if err := tx.Prefetch(ctx, prefetch...); err != nil {
+				return err
+			}
+		}
+		return f(tx, now)
+	})
 }
 
 func (s *TiKVShardedStore) readLeader(ctx context.Context, tx ShardedTxn) (LeaderRecord, error) {
@@ -268,7 +299,7 @@ func (s *TiKVShardedStore) Initialize(ctx context.Context) (*TiKVShardedLeader, 
 	err := s.runTxn(ctx, true, func(tx ShardedTxn, now time.Time) error {
 		l, err := s.readLeader(ctx, tx)
 		if err == nil {
-			if l.InstanceID != s.instance {
+			if l.Frozen || l.InstanceID != s.instance {
 				return ErrFenced
 			}
 			term = l.Term
@@ -292,55 +323,12 @@ func (s *TiKVShardedStore) Initialize(ctx context.Context) (*TiKVShardedLeader, 
 			return err
 		}
 		term = 1
-		return nil
+		return s.resetFences(tx, term)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return s.newLeader(term), nil
-}
-
-func (s *TiKVShardedStore) Recover(ctx context.Context) (*TiKVShardedLeader, error) {
-	for {
-		var old LeaderRecord
-		err := s.runTxn(ctx, false, func(tx ShardedTxn, _ time.Time) error {
-			var e error
-			old, e = s.readLeader(ctx, tx)
-			return e
-		})
-		if err != nil {
-			return nil, err
-		}
-		if old.InstanceID == s.instance {
-			return s.newLeader(old.Term), nil
-		}
-		if old.Term == math.MaxUint64 {
-			return nil, cg.Invalid
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(s.cfg.TakeoverWindow):
-		}
-		err = s.runTxn(ctx, true, func(tx ShardedTxn, now time.Time) error {
-			cur, e := s.readLeader(ctx, tx)
-			if e != nil {
-				return e
-			}
-			if cur != old {
-				return errRetry
-			}
-			next := LeaderRecord{InstanceID: s.instance, Term: old.Term + 1, RenewSeq: 1, Since: now}
-			return setJSON(tx, s.leaderKey, next)
-		})
-		if errors.Is(err, errRetry) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		return s.newLeader(old.Term + 1), nil
-	}
 }
 
 func (l *TiKVShardedLeader) fencedLeader(ctx context.Context, tx ShardedTxn) (LeaderRecord, error) {
@@ -351,19 +339,25 @@ func (l *TiKVShardedLeader) fencedLeader(ctx context.Context, tx ShardedTxn) (Le
 	if rec.Term != l.term || rec.InstanceID != l.instance {
 		return LeaderRecord{}, ErrFenced
 	}
+	if rec.Frozen {
+		return LeaderRecord{}, cg.Unavailable
+	}
 	return rec, nil
 }
 
-// Renew reads meta/leader (fencing only, NO write) and updates ONLY member/<id>,
-// allowing 100+ nodes to renew concurrently with zero write conflicts (B9).
+// Hold a distinct fence slot through all attempts, including duplicate renewals.
 func (l *TiKVShardedLeader) Renew(ctx context.Context, id string, gen, seq uint64) error {
 	if id == "" || gen == 0 || seq == 0 {
 		return cg.Invalid
 	}
-	return l.runTxn(ctx, true, func(tx ShardedTxn, now time.Time) error {
-		if _, err := l.fencedLeader(ctx, tx); err != nil {
-			return err
-		}
+	var slot int
+	select {
+	case slot = <-l.slots:
+		defer func() { l.slots <- slot }()
+	default:
+		return cg.Busy
+	}
+	return l.writeTxn(ctx, slot, l.memberKey(id), func(tx ShardedTxn, now time.Time) error {
 		m, ok, err := l.readMember(ctx, tx, id)
 		if err != nil {
 			return err
@@ -391,10 +385,7 @@ func (l *TiKVShardedLeader) Apply(ctx context.Context, caller string, m Mutation
 	if err != nil {
 		return result, err
 	}
-	err = l.runTxn(ctx, true, func(tx ShardedTxn, now time.Time) error {
-		if _, err := l.fencedLeader(ctx, tx); err != nil {
-			return err
-		}
+	err = l.writeTxn(ctx, projectionSlot, l.receiptKey(m.RequestID), func(tx ShardedTxn, now time.Time) error {
 		if !m.Deadline.After(now) || m.Deadline.Sub(now) > l.cfg.RetryWindow {
 			return ErrExpired
 		}
@@ -453,8 +444,7 @@ func (l *TiKVShardedLeader) Apply(ctx context.Context, caller string, m Mutation
 	return result, nil
 }
 
-// RenewAndExpire merges leadership renewal, expired-member reaping, and bounded
-// expired-receipt cleanup into a single TiKV transaction (halving tick txns).
+// RenewAndExpire renews leadership and expires members in one transaction.
 func (l *TiKVShardedLeader) RenewAndExpire(ctx context.Context) (int, error) {
 	expiredCount := 0
 	err := l.runTxn(ctx, true, func(tx ShardedTxn, now time.Time) error {
@@ -533,6 +523,9 @@ func (l *TiKVShardedLeader) RenewAndExpire(ctx context.Context) (int, error) {
 			expiredCount++
 		}
 		if snapDirty && snap != nil {
+			if err = l.touchFence(ctx, tx, projectionSlot); err != nil {
+				return err
+			}
 			return setJSON(tx, l.snapshotKey, *snap)
 		}
 		return nil

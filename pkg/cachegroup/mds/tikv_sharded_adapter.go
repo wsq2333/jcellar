@@ -48,8 +48,15 @@ type txnkvShardedTxn struct {
 	tx *transaction.KVTxn
 }
 
+func (t *txnkvShardedTxn) StartTS() uint64 { return t.tx.StartTS() }
 func (t *txnkvShardedTxn) Now() time.Time {
 	return time.UnixMilli(oracle.ExtractPhysical(t.tx.StartTS())).UTC()
+}
+
+func (t *txnkvShardedTxn) Prefetch(ctx context.Context, keys ...[]byte) error {
+	// BatchGet fills client-go's per-transaction cache, including negative entries.
+	_, err := t.tx.BatchGet(ctx, keys)
+	return err
 }
 
 func (t *txnkvShardedTxn) Get(ctx context.Context, key []byte) ([]byte, error) {
