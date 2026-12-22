@@ -78,6 +78,11 @@ func nextGeneration(root string) (uint64, error) {
 }
 
 func (c Config) ServeNode(ctx context.Context) error {
+	nodeCfg, rpcMode, binaryListen, binaryCfg, err := c.nodeRuntime()
+	if err != nil {
+		return err
+	}
+	stateDir := c.nodeStateDir()
 	k, err := c.credentials()
 	if err != nil {
 		return err
@@ -96,7 +101,7 @@ func (c Config) ServeNode(ctx context.Context) error {
 		return err
 	}
 	defer ctl.http.CloseIdleConnections()
-	n, err := node.Open(node.Config{Directory: c.Directory, DiskBytes: c.DiskBytes, WorkBytes: 256 << 20, BackgroundBytes: 128 << 20, MaxJobs: 16, BackgroundJobs: 8, BackgroundWorkers: 4, MaxWaiters: 128, MaxRequests: 128, WorkTimeout: 10 * time.Second}, p)
+	n, err := node.Open(nodeCfg, p)
 	if err != nil {
 		return err
 	}
@@ -110,7 +115,7 @@ func (c Config) ServeNode(ctx context.Context) error {
 	var marker drainMarker
 	var resume *heartbeat
 	var generation uint64
-	err = readConfig(markerPath(c.Directory), &marker)
+	err = readConfig(markerPath(stateDir), &marker)
 	if err == nil {
 		resume = &marker.Request
 		if c.Lifecycle == nil || marker.Group != c.Group || marker.ID != c.ID || resume.Group != c.Group || resume.Generation == 0 || (resume.Operation != mds.Drain && resume.Operation != mds.Remove) {
@@ -120,23 +125,38 @@ func (c Config) ServeNode(ctx context.Context) error {
 		// Fence new reads before opening the listener on a draining disk.
 		n.Drain()
 	} else if os.IsNotExist(err) {
-		generation, err = nextGeneration(c.Directory)
+		generation, err = nextGeneration(stateDir)
 		if err != nil {
 			return err
 		}
 	} else {
 		return err
 	}
-	l, err := net.Listen("tcp", c.Listen)
-	if err != nil {
-		return err
+	var httpLn, binLn net.Listener
+	if rpcMode == "http" || rpcMode == "both" {
+		httpLn, err = net.Listen("tcp", c.Listen)
+		if err != nil {
+			return err
+		}
+		defer httpLn.Close()
 	}
-	defer l.Close()
+	if rpcMode == "binary" || rpcMode == "both" {
+		binLn, err = net.Listen("tcp", binaryListen)
+		if err != nil {
+			return err
+		}
+		defer binLn.Close()
+	}
 	g, ctx := errgroup.WithContext(ctx)
-	g.Go(func() error { return n.Serve(ctx, l) })
+	if httpLn != nil {
+		g.Go(func() error { return n.Serve(ctx, httpLn) })
+	}
+	if binLn != nil {
+		g.Go(func() error { return n.ServeBinary(ctx, binLn, binaryCfg) })
+	}
 	if c.Lifecycle != nil {
 		commands := make(chan adminCall)
-		g.Go(func() error { return localAdmin(ctx, c.Directory, commands) })
+		g.Go(func() error { return localAdmin(ctx, stateDir, commands) })
 		g.Go(func() error { return c.runLifecycle(ctx, ctl, p, n, generation, resume, commands) })
 		return g.Wait()
 	}

@@ -42,6 +42,7 @@ import (
 	"github.com/wsq2333/jcellar/pkg/cachegroup/client"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/mds"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/node"
+	"github.com/wsq2333/jcellar/pkg/cachegroup/rpc"
 )
 
 // NodeSpec describes a trusted cache node's advertised address and routing metadata.
@@ -79,6 +80,280 @@ type Config struct {
 	Timing                            TimingConfig        `json:"Timing,omitempty"`
 	Directory                         string
 	DiskBytes                         int64
+	NodeRuntime                       *NodeRuntimeConfig   `json:"NodeRuntime,omitempty"`
+	ClientRuntime                     *ClientRuntimeConfig `json:"ClientRuntime,omitempty"`
+}
+
+// NodeRuntimeConfig overrides jcellar-node engine limits, cache mode, L1 DRAM,
+// multi-disk paths, and binary/HTTP RPC listeners.
+type NodeRuntimeConfig struct {
+	Mode              node.Mode `json:"Mode,omitempty"`              // "" -> "fs_cache"
+	Eviction          string    `json:"Eviction,omitempty"`          // "" -> mode default (sieve/lru)
+	Directories       []string  `json:"Directories,omitempty"`       // overrides Config.Directory
+	DRAMBytes         int64     `json:"DRAMBytes,omitempty"`         // 0 disables L1
+	MaxDRAMEntryBytes int64     `json:"MaxDRAMEntryBytes,omitempty"`
+	WorkBytes         int64     `json:"WorkBytes,omitempty"`         // default 256<<20
+	BackgroundBytes   int64     `json:"BackgroundBytes,omitempty"`   // default 128<<20
+	MaxJobs           int       `json:"MaxJobs,omitempty"`           // default 16
+	BackgroundJobs    int       `json:"BackgroundJobs,omitempty"`    // default 8
+	BackgroundWorkers int       `json:"BackgroundWorkers,omitempty"` // default 4
+	MaxWaiters        int       `json:"MaxWaiters,omitempty"`        // default 128
+	MaxRequests       int       `json:"MaxRequests,omitempty"`       // default 128
+	MaxConns          int       `json:"MaxConns,omitempty"`          // default MaxRequests (HTTP listener)
+	WorkTimeoutSecs   int       `json:"WorkTimeoutSecs,omitempty"`   // default 10
+	RPCMode           string    `json:"RPCMode,omitempty"`           // "http" (default) | "binary" | "both"
+	BinaryListen      string    `json:"BinaryListen,omitempty"`      // required when RPCMode is binary/both
+	BinaryMaxStreams  int       `json:"BinaryMaxStreams,omitempty"`  // per-conn stream cap
+	BinaryMaxConns    int       `json:"BinaryMaxConns,omitempty"`    // server conn cap
+}
+
+// ClientRuntimeConfig overrides mount RPC transport, cold-read policy, pool,
+// background load queue, and topology timeouts.
+type ClientRuntimeConfig struct {
+	RPCMode             string `json:"RPCMode,omitempty"`             // "http" (default) | "binary"
+	ColdReadPolicy      string `json:"ColdReadPolicy,omitempty"`      // "direct_first" (default) | "owner_pull"
+	MaxConnsPerNode     int    `json:"MaxConnsPerNode,omitempty"`     // http: default 32; binary: default 2
+	MaxStreamsPerConn   int    `json:"MaxStreamsPerConn,omitempty"`   // binary only
+	ReaderTimeoutSecs   int    `json:"ReaderTimeoutSecs,omitempty"`   // default 10
+	ReaderAttemptSecs   int    `json:"ReaderAttemptSecs,omitempty"`   // default 2
+	QueueCapacity       int    `json:"QueueCapacity,omitempty"`       // default 256
+	QueueWorkers        int    `json:"QueueWorkers,omitempty"`        // default 4
+	QueueAttempts       int    `json:"QueueAttempts,omitempty"`       // default 3
+	QueueTTLSecs        int    `json:"QueueTTLSecs,omitempty"`        // default 15
+	QueueAttemptSecs    int    `json:"QueueAttemptSecs,omitempty"`    // default 2
+	QueueBackoffMs      int    `json:"QueueBackoffMs,omitempty"`      // default 100
+	TopologyStartupSecs int    `json:"TopologyStartupSecs,omitempty"` // default 12
+	TopologyFetchSecs   int    `json:"TopologyFetchSecs,omitempty"`   // default 2
+	TopologyRecheckSecs int    `json:"TopologyRecheckSecs,omitempty"` // default 15
+}
+
+func durationFromUnit(val, def int, unit time.Duration) (time.Duration, error) {
+	if val < 0 || int64(val) > math.MaxInt64/int64(unit) {
+		return 0, cg.Invalid
+	}
+	if val == 0 {
+		val = def
+	}
+	return time.Duration(val) * unit, nil
+}
+
+func (c Config) nodeStateDir() string {
+	if c.NodeRuntime != nil && len(c.NodeRuntime.Directories) > 0 {
+		return c.NodeRuntime.Directories[0]
+	}
+	return c.Directory
+}
+
+func (c Config) nodeRuntime() (node.Config, string, string, rpc.ServerConfig, error) {
+	nr := NodeRuntimeConfig{}
+	if c.NodeRuntime != nil {
+		nr = *c.NodeRuntime
+	}
+	if nr.DRAMBytes < 0 || nr.MaxDRAMEntryBytes < 0 || nr.WorkBytes < 0 || nr.BackgroundBytes < 0 ||
+		nr.MaxJobs < 0 || nr.BackgroundJobs < 0 || nr.BackgroundWorkers < 0 || nr.MaxWaiters < 0 ||
+		nr.MaxRequests < 0 || nr.MaxConns < 0 || nr.BinaryMaxStreams < 0 || nr.BinaryMaxConns < 0 {
+		return node.Config{}, "", "", rpc.ServerConfig{}, cg.Invalid
+	}
+	workTimeout, err := durationFromUnit(nr.WorkTimeoutSecs, 10, time.Second)
+	if err != nil {
+		return node.Config{}, "", "", rpc.ServerConfig{}, err
+	}
+	rpcMode := nr.RPCMode
+	if rpcMode == "" {
+		rpcMode = "http"
+	}
+	switch rpcMode {
+	case "http":
+		if nr.BinaryListen != "" || c.Listen == "" {
+			return node.Config{}, "", "", rpc.ServerConfig{}, cg.Invalid
+		}
+	case "binary":
+		if nr.BinaryListen == "" {
+			return node.Config{}, "", "", rpc.ServerConfig{}, cg.Invalid
+		}
+	case "both":
+		if c.Listen == "" || nr.BinaryListen == "" || nr.BinaryListen == c.Listen {
+			return node.Config{}, "", "", rpc.ServerConfig{}, cg.Invalid
+		}
+	default:
+		return node.Config{}, "", "", rpc.ServerConfig{}, cg.Invalid
+	}
+	mode := nr.Mode
+	if mode != "" && !mode.Valid() {
+		return node.Config{}, "", "", rpc.ServerConfig{}, cg.Invalid
+	}
+	workBytes := nr.WorkBytes
+	if workBytes == 0 {
+		workBytes = 256 << 20
+	}
+	bgBytes := nr.BackgroundBytes
+	if bgBytes == 0 {
+		bgBytes = 128 << 20
+	}
+	maxJobs := nr.MaxJobs
+	if maxJobs == 0 {
+		maxJobs = 16
+	}
+	bgJobs := nr.BackgroundJobs
+	if bgJobs == 0 {
+		bgJobs = 8
+	}
+	bgWorkers := nr.BackgroundWorkers
+	if bgWorkers == 0 {
+		bgWorkers = 4
+	}
+	maxWaiters := nr.MaxWaiters
+	if maxWaiters == 0 {
+		maxWaiters = 128
+	}
+	maxRequests := nr.MaxRequests
+	if maxRequests == 0 {
+		maxRequests = 128
+	}
+	if maxJobs <= bgJobs || bgJobs < 1 || bgWorkers < 1 || bgWorkers > bgJobs || workBytes <= bgBytes || bgBytes < 1 {
+		return node.Config{}, "", "", rpc.ServerConfig{}, cg.Invalid
+	}
+	nodeCfg := node.Config{
+		Mode:              mode,
+		Eviction:          nr.Eviction,
+		Directory:         c.Directory,
+		Directories:       nr.Directories,
+		DRAMBytes:         nr.DRAMBytes,
+		MaxDRAMEntryBytes: nr.MaxDRAMEntryBytes,
+		DiskBytes:         c.DiskBytes,
+		WorkBytes:         workBytes,
+		BackgroundBytes:   bgBytes,
+		MaxJobs:           maxJobs,
+		BackgroundJobs:    bgJobs,
+		BackgroundWorkers: bgWorkers,
+		MaxWaiters:        maxWaiters,
+		MaxRequests:       maxRequests,
+		WorkTimeout:       workTimeout,
+		MaxConns:          nr.MaxConns,
+	}
+	srvCfg := rpc.ServerConfig{
+		MaxConns:          nr.BinaryMaxConns,
+		MaxInFlight:       maxRequests,
+		MaxStreamsPerConn: nr.BinaryMaxStreams,
+		WriteTimeout:      workTimeout,
+		IdleTimeout:       workTimeout,
+	}
+	return nodeCfg, rpcMode, nr.BinaryListen, srvCfg, nil
+}
+
+type resolvedClientRuntime struct {
+	rpcMode           string
+	coldReadPolicy    string
+	maxConnsPerNode   int
+	maxStreamsPerConn int
+	readerTimeout     time.Duration
+	readerAttempt     time.Duration
+	queue             client.QueueConfig
+	topo              cg.TopologyConfig
+}
+
+func (c Config) clientRuntime(ringSpec string) (resolvedClientRuntime, error) {
+	cr := ClientRuntimeConfig{}
+	if c.ClientRuntime != nil {
+		cr = *c.ClientRuntime
+	}
+	if cr.MaxConnsPerNode < 0 || cr.MaxStreamsPerConn < 0 || cr.QueueCapacity < 0 || cr.QueueWorkers < 0 || cr.QueueAttempts < 0 {
+		return resolvedClientRuntime{}, cg.Invalid
+	}
+	rpcMode := cr.RPCMode
+	if rpcMode == "" {
+		rpcMode = "http"
+	}
+	if rpcMode != "http" && rpcMode != "binary" {
+		return resolvedClientRuntime{}, cg.Invalid
+	}
+	policy := cr.ColdReadPolicy
+	if policy == "" {
+		policy = client.ColdReadDirectFirst
+	}
+	if policy != client.ColdReadDirectFirst && policy != client.ColdReadOwnerPull {
+		return resolvedClientRuntime{}, cg.Invalid
+	}
+	maxConns := cr.MaxConnsPerNode
+	if maxConns == 0 {
+		if rpcMode == "binary" {
+			maxConns = 2
+		} else {
+			maxConns = 32
+		}
+	}
+	readerTimeout, err := durationFromUnit(cr.ReaderTimeoutSecs, 10, time.Second)
+	if err != nil {
+		return resolvedClientRuntime{}, err
+	}
+	readerAttempt, err := durationFromUnit(cr.ReaderAttemptSecs, 2, time.Second)
+	if err != nil || readerAttempt >= readerTimeout {
+		return resolvedClientRuntime{}, cg.Invalid
+	}
+	queueTTL, err := durationFromUnit(cr.QueueTTLSecs, 15, time.Second)
+	if err != nil {
+		return resolvedClientRuntime{}, err
+	}
+	queueAttempt, err := durationFromUnit(cr.QueueAttemptSecs, 2, time.Second)
+	if err != nil {
+		return resolvedClientRuntime{}, err
+	}
+	queueBackoff, err := durationFromUnit(cr.QueueBackoffMs, 100, time.Millisecond)
+	if err != nil {
+		return resolvedClientRuntime{}, err
+	}
+	topoStartup, err := durationFromUnit(cr.TopologyStartupSecs, 12, time.Second)
+	if err != nil {
+		return resolvedClientRuntime{}, err
+	}
+	topoFetch, err := durationFromUnit(cr.TopologyFetchSecs, 2, time.Second)
+	if err != nil {
+		return resolvedClientRuntime{}, err
+	}
+	topoRecheck, err := durationFromUnit(cr.TopologyRecheckSecs, 15, time.Second)
+	if err != nil {
+		return resolvedClientRuntime{}, err
+	}
+	qCap := cr.QueueCapacity
+	if qCap == 0 {
+		qCap = 256
+	}
+	qWorkers := cr.QueueWorkers
+	if qWorkers == 0 {
+		qWorkers = 4
+	}
+	qAttempts := cr.QueueAttempts
+	if qAttempts == 0 {
+		qAttempts = 3
+	}
+	if qWorkers > qCap {
+		return resolvedClientRuntime{}, cg.Invalid
+	}
+	return resolvedClientRuntime{
+		rpcMode:           rpcMode,
+		coldReadPolicy:    policy,
+		maxConnsPerNode:   maxConns,
+		maxStreamsPerConn: cr.MaxStreamsPerConn,
+		readerTimeout:     readerTimeout,
+		readerAttempt:     readerAttempt,
+		queue: client.QueueConfig{
+			Capacity: qCap,
+			Workers:  qWorkers,
+			Attempts: qAttempts,
+			TTL:      queueTTL,
+			Attempt:  queueAttempt,
+			Backoff:  queueBackoff,
+		},
+		topo: cg.TopologyConfig{
+			GroupID:         c.Group,
+			RingSpec:        ringSpec,
+			StartupTimeout:  topoStartup,
+			FetchTimeout:    topoFetch,
+			RecheckInterval: topoRecheck,
+			MinBackoff:      100 * time.Millisecond,
+			MaxBackoff:      2 * time.Second,
+		},
+	}, nil
 }
 
 func (c Config) resolveNode(id string) (NodeSpec, bool) {
@@ -290,6 +565,10 @@ func StartMountWithMetrics(ctx context.Context, path string, f *meta.Format, par
 	if err != nil {
 		return nil, nil, err
 	}
+	rt, err := c.clientRuntime(spec)
+	if err != nil {
+		return nil, nil, err
+	}
 	if len(c.TraceKeys) > 1024 {
 		return nil, nil, cg.Invalid
 	}
@@ -307,34 +586,60 @@ func StartMountWithMetrics(ctx context.Context, path string, f *meta.Format, par
 	if err != nil {
 		return nil, nil, err
 	}
-	t, err := cg.StartTopology(ctx, ctl, cg.TopologyConfig{GroupID: c.Group, RingSpec: spec, StartupTimeout: 12 * time.Second, FetchTimeout: 2 * time.Second, RecheckInterval: 15 * time.Second, MinBackoff: 100 * time.Millisecond, MaxBackoff: 2 * time.Second})
+	t, err := cg.StartTopology(ctx, ctl, rt.topo)
 	if err != nil {
 		ctl.http.CloseIdleConnections()
 		return nil, nil, err
 	}
-	pool, err := node.NewPool(p, 32)
-	if err != nil {
-		t.Close()
-		ctl.http.CloseIdleConnections()
-		return nil, nil, err
+	var rpcClient client.RPC
+	var closePool func()
+	if rt.rpcMode == "binary" {
+		mp, mpErr := rpc.NewMuxPool(p, rpc.MuxPoolConfig{
+			ConnsPerNode:      rt.maxConnsPerNode,
+			MaxStreamsPerConn: rt.maxStreamsPerConn,
+		})
+		if mpErr != nil {
+			t.Close()
+			ctl.http.CloseIdleConnections()
+			return nil, nil, mpErr
+		}
+		rpcClient = mp
+		closePool = mp.Close
+	} else {
+		hp, hpErr := node.NewPool(p, rt.maxConnsPerNode)
+		if hpErr != nil {
+			t.Close()
+			ctl.http.CloseIdleConnections()
+			return nil, nil, hpErr
+		}
+		rpcClient = hp
+		closePool = hp.Close
 	}
 	obsCtx, stop := context.WithCancel(ctx)
-	observed := observe(obsCtx, reg, pool, p, c.TraceKeys)
-	q, err := client.NewQueue(ctx, c.Group, t, observed, client.QueueConfig{Capacity: 256, Workers: 4, Attempts: 3, TTL: 15 * time.Second, Attempt: 2 * time.Second, Backoff: 100 * time.Millisecond})
-	if err != nil {
-		stop()
-		pool.Close()
-		t.Close()
-		ctl.http.CloseIdleConnections()
-		return nil, nil, err
+	observed := observe(obsCtx, reg, rpcClient, p, c.TraceKeys)
+	var loads client.Submitter
+	closeQueue := func() {}
+	var q *client.Queue
+	if rt.coldReadPolicy == client.ColdReadDirectFirst {
+		var qErr error
+		q, qErr = client.NewQueue(ctx, c.Group, t, observed, rt.queue)
+		if qErr != nil {
+			stop()
+			closePool()
+			t.Close()
+			ctl.http.CloseIdleConnections()
+			return nil, nil, qErr
+		}
+		loads = q
+		closeQueue = q.Close
 	}
 	mountMetrics(reg, q, t)
 	cleanup := func() {
 		p.Revoke()
 		stop()
-		q.Close()
+		closeQueue()
 		t.Close()
-		pool.Close()
+		closePool()
 		ctl.http.CloseIdleConnections()
 	}
 	if parent != nil {
@@ -343,7 +648,17 @@ func StartMountWithMetrics(ctx context.Context, path string, f *meta.Format, par
 			return nil, nil, e
 		}
 	}
-	return &client.Reader{Group: c.Group, Layout: layout, Topology: t, RPC: observed, Direct: observed, Loads: q, Timeout: 10 * time.Second, Attempt: 2 * time.Second}, sync.OnceFunc(func() {
+	return &client.Reader{
+		Group:          c.Group,
+		Layout:         layout,
+		Topology:       t,
+		RPC:            observed,
+		Direct:         observed,
+		Loads:          loads,
+		Timeout:        rt.readerTimeout,
+		Attempt:        rt.readerAttempt,
+		ColdReadPolicy: rt.coldReadPolicy,
+	}, sync.OnceFunc(func() {
 		cleanup()
 		if parent != nil {
 			parent.Unregister(registry)

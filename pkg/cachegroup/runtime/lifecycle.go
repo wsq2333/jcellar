@@ -73,7 +73,7 @@ func markerPath(root string) string { return filepath.Join(root, "juicefs-cacheg
 func (c Config) NodeCommand(ctx context.Context, action string, generation uint64) (AdminStatus, error) {
 	var result AdminStatus
 	d := net.Dialer{Timeout: time.Second}
-	conn, err := d.DialContext(ctx, "unix", socketPath(c.Directory))
+	conn, err := d.DialContext(ctx, "unix", socketPath(c.nodeStateDir()))
 	if err != nil {
 		return result, err
 	}
@@ -182,7 +182,7 @@ func (c *controlClient) own(ctx context.Context, mutation *heartbeat) (memberSta
 }
 
 func (c Config) diskCheck() error {
-	f, err := os.CreateTemp(c.Directory, ".preflight-*")
+	f, err := os.CreateTemp(c.nodeStateDir(), ".preflight-*")
 	if err != nil {
 		return err
 	}
@@ -206,7 +206,8 @@ func (c Config) diskCheck() error {
 }
 
 func (c Config) persistDrain(h heartbeat) error {
-	f, err := os.CreateTemp(c.Directory, ".drain-*")
+	dir := c.nodeStateDir()
+	f, err := os.CreateTemp(dir, ".drain-*")
 	if err != nil {
 		return err
 	}
@@ -221,10 +222,10 @@ func (c Config) persistDrain(h heartbeat) error {
 	if err != nil {
 		return err
 	}
-	if err = os.Rename(f.Name(), markerPath(c.Directory)); err != nil {
+	if err = os.Rename(f.Name(), markerPath(dir)); err != nil {
 		return err
 	}
-	return syncRoot(c.Directory)
+	return syncRoot(dir)
 }
 
 func syncRoot(root string) error {
@@ -299,10 +300,10 @@ func (c Config) runLifecycle(ctx context.Context, ctl *controlClient, p *auth.Po
 					result.Error = "removal not confirmed"
 					break
 				}
-				if e = os.Remove(markerPath(c.Directory)); e != nil {
+				if e = os.Remove(markerPath(c.nodeStateDir())); e != nil {
 					return e
 				}
-				if e = syncRoot(c.Directory); e != nil {
+				if e = syncRoot(c.nodeStateDir()); e != nil {
 					return e
 				}
 				status.Phase = "restart-required"

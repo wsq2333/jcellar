@@ -88,7 +88,7 @@ func nodeMetrics(reg prometheus.Registerer, n *node.Node) {
 }
 
 func mountMetrics(reg prometheus.Registerer, q *client.Queue, t *cg.TopologySubscriber) {
-	reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "queue_pending", Help: "Distinct queued and running load submissions."}, func() float64 { return float64(q.Pending()) }),
+	reg.MustRegister(
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "revision", Help: "Last accepted topology revision."}, func() float64 { return float64(t.Stats().Revision) }),
 		prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "reconnects_total", Help: "Topology reconnects."}, func() float64 { return float64(t.Stats().Reconnects) }),
 		prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "rejected_total", Help: "Rejected topology updates."}, func() float64 {
@@ -98,6 +98,10 @@ func mountMetrics(reg prometheus.Registerer, q *client.Queue, t *cg.TopologySubs
 			}
 			return float64(total)
 		}))
+	if q == nil {
+		return
+	}
+	reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "queue_pending", Help: "Distinct queued and running load submissions."}, func() float64 { return float64(q.Pending()) }))
 	for label, get := range map[string]func(client.QueueStats) uint64{
 		"admitted":  func(s client.QueueStats) uint64 { return s.Admitted },
 		"merged":    func(s client.QueueStats) uint64 { return s.Merged },
