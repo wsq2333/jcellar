@@ -81,7 +81,7 @@ func TestReadLadder(t *testing.T) {
 			if tc.offline {
 				f.ring = ring(t, "", 1)
 			}
-			r := Reader{"g", cg.VolumeLayout{UUID: [16]byte{1}, BlockSize: 4, MaxSliceSize: 64}, f, f, f, f, time.Second, time.Millisecond * 100}
+			r := Reader{Group: "g", Layout: cg.VolumeLayout{UUID: [16]byte{1}, BlockSize: 4, MaxSliceSize: 64}, Topology: f, RPC: f, Direct: f, Loads: f, Timeout: time.Second, Attempt: time.Millisecond * 100}
 			n, err := r.ReadMapping(context.Background(), cg.SliceMapping{ID: 1, Size: 3, Length: 2, Offset: 1}, 0, make([]byte, 2))
 			if (tc.want == cg.Data && (err != nil || n != 2)) || (tc.want != cg.Data && !errors.Is(err, tc.want)) || f.gets != tc.gets || f.refresh != tc.refresh || f.loads != tc.loads || len(f.replies) != 0 {
 				t.Fatal(n, err, f)
@@ -134,7 +134,7 @@ func TestSameRingFailover(t *testing.T) {
 	first, _ := rv.Owner(key)
 	for _, refreshErr := range []error{nil, context.DeadlineExceeded, cg.Denied} {
 		f := &failover{fake: &fake{ring: rv, next: rv, replies: []cg.Status{cg.Unavailable, cg.Miss, cg.Data}}, refreshErr: refreshErr}
-		r := Reader{"g", layout, f, f, nil, nil, time.Second, 100 * time.Millisecond}
+		r := Reader{Group: "g", Layout: layout, Topology: f, RPC: f, Timeout: time.Second, Attempt: 100 * time.Millisecond}
 		buf := []byte{1, 1}
 		n, err := r.ReadMapping(context.Background(), cg.SliceMapping{ID: 1, Size: 4, Length: 4}, 1, buf)
 		if refreshErr == cg.Denied {
@@ -158,7 +158,7 @@ func TestSameRingFailover(t *testing.T) {
 	}
 	for _, next := range []*cg.RingView{ring(t, "a", 1), ring(t, "", 2)} {
 		f := &fake{ring: ring(t, "a", 1), next: next, replies: []cg.Status{cg.Unavailable, cg.Data}}
-		r := Reader{"g", layout, f, f, nil, nil, time.Second, 100 * time.Millisecond}
+		r := Reader{Group: "g", Layout: layout, Topology: f, RPC: f, Timeout: time.Second, Attempt: 100 * time.Millisecond}
 		if _, err := r.ReadMapping(context.Background(), cg.SliceMapping{ID: 1, Size: 4, Length: 4}, 1, make([]byte, 2)); err != cg.Unavailable || len(f.calls) != 1 {
 			t.Fatal(err, f.calls)
 		}
@@ -200,7 +200,7 @@ func TestDirectReadBudget(t *testing.T) {
 				<-c.Done()
 				return nil, c.Err()
 			})
-			r := Reader{"g", cg.VolumeLayout{UUID: [16]byte{1}, BlockSize: 4, MaxSliceSize: 64}, f, f, direct, f, 400 * time.Millisecond, 20 * time.Millisecond}
+			r := Reader{Group: "g", Layout: cg.VolumeLayout{UUID: [16]byte{1}, BlockSize: 4, MaxSliceSize: 64}, Topology: f, RPC: f, Direct: direct, Loads: f, Timeout: 400 * time.Millisecond, Attempt: 20 * time.Millisecond}
 			n, err := r.ReadMapping(ctx, cg.SliceMapping{ID: 1, Size: 4, Length: 4}, 1, make([]byte, 2))
 			switch tc {
 			case "silent":

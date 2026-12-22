@@ -37,6 +37,12 @@ type Direct interface {
 }
 type Submitter interface{ TrySubmit(cg.BlockKey) bool }
 
+// ColdReadPolicy selects how Reader serves a cache miss.
+const (
+	ColdReadDirectFirst = "direct_first" // default: mount reads source directly and submits background load
+	ColdReadOwnerPull   = "owner_pull"   // owner single-flights full block via ReadThrough (~1.0x source GETs)
+)
+
 type Reader struct {
 	Group            string
 	Layout           cg.VolumeLayout
@@ -45,12 +51,16 @@ type Reader struct {
 	Direct           Direct
 	Loads            Submitter
 	Timeout, Attempt time.Duration
+	ColdReadPolicy   string // "" or "direct_first" (default) | "owner_pull"
 }
 
 // ReadMapping fills dst from an already authorized, resolved file extent.
 // Partial results carry their exact byte count and the first terminal error.
 func (r *Reader) ReadMapping(ctx context.Context, m cg.SliceMapping, off uint32, dst []byte) (int, error) {
 	if r.Timeout <= 0 || r.Attempt <= 0 || r.Attempt >= r.Timeout || r.Topology == nil || r.RPC == nil || r.Group == "" || uint64(len(dst)) > 1<<32-1 {
+		return 0, cg.Invalid
+	}
+	if r.ColdReadPolicy != "" && r.ColdReadPolicy != ColdReadDirectFirst && r.ColdReadPolicy != ColdReadOwnerPull {
 		return 0, cg.Invalid
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.Timeout)
@@ -146,6 +156,9 @@ func (r *Reader) read(ctx context.Context, k cg.BlockKey, span cg.BlockRange) ([
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if r.ColdReadPolicy == ColdReadOwnerPull {
+		return r.readOwnerPull(ctx, m, q, ok, st, deadline)
+	}
 	action := cg.AfterCacheRead(st, r.Direct != nil, true)
 	if action == cg.ReadSource {
 		// Keep the original deadline on q for ReadThrough.
@@ -197,6 +210,59 @@ func (r *Reader) read(ctx context.Context, k cg.BlockKey, span cg.BlockRange) ([
 	data, status := q.Result(r.RPC.Call(ctx, m, q))
 	if status != cg.Data {
 		return nil, status
+	}
+	return data, nil
+}
+
+// readOwnerPull sends cold misses to the healthy owner via ReadThrough so
+// sequential range reads coalesce into a single source GET. Only non-Denied
+// owner failures fall back to Direct (without submitting background Loads).
+func (r *Reader) readOwnerPull(ctx context.Context, m cg.RoutingMember, q cg.Request, ok bool, cacheStatus cg.Status, deadline time.Time) ([]byte, error) {
+	if cacheStatus == cg.Denied {
+		return nil, cg.Denied
+	}
+	fallbackStatus := cacheStatus
+	if ok {
+		rtReq := q
+		rtReq.Operation = cg.ReadThrough
+		var data []byte
+		var rtStatus cg.Status
+		if r.Direct != nil {
+			data, rtStatus = r.attempt(ctx, m, rtReq)
+		} else {
+			rtReq.Deadline = deadline
+			data, rtStatus = rtReq.Result(r.RPC.Call(ctx, m, rtReq))
+		}
+		if rtStatus == cg.Data {
+			return data, nil
+		}
+		if rtStatus == cg.Denied {
+			return nil, cg.Denied
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if rtStatus != cg.Unavailable && rtStatus != cg.Busy && rtStatus != cg.StaleRoute {
+			return nil, rtStatus
+		}
+		fallbackStatus = rtStatus
+	}
+	if r.Direct == nil {
+		return nil, fallbackStatus
+	}
+	// auth.Policy.ReadDirect requires Operation == ReadCached.
+	directReq := q
+	directReq.Operation = cg.ReadCached
+	directReq.Deadline = deadline
+	data, err := r.Direct.ReadDirect(ctx, directReq)
+	if err != nil {
+		return nil, err
+	}
+	if _, status := directReq.Result(cg.Reply{Status: cg.Data, Bytes: data}); status != cg.Data {
+		return nil, status
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return data, nil
 }
