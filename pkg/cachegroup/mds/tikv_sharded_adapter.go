@@ -20,13 +20,15 @@ package mds
 
 import (
 	"context"
-	"slices"
 	"time"
 
 	kvErr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/oracle"
+	"github.com/tikv/client-go/v2/tikv"
+	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/txnkv"
 	"github.com/tikv/client-go/v2/txnkv/transaction"
+	"github.com/tikv/client-go/v2/txnkv/txnsnapshot"
 )
 
 type txnkvShardedAdapter struct {
@@ -38,14 +40,15 @@ func (a txnkvShardedAdapter) Begin() (ShardedTxn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &txnkvShardedTxn{tx: tx}, nil
+	return &txnkvShardedTxn{tx: tx, client: a.client}, nil
 }
 
 func (txnkvShardedAdapter) IsNotFound(err error) bool      { return kvErr.IsErrNotFound(err) }
 func (txnkvShardedAdapter) IsWriteConflict(err error) bool { return kvErr.IsErrWriteConflict(err) }
 
 type txnkvShardedTxn struct {
-	tx *transaction.KVTxn
+	tx     *transaction.KVTxn
+	client *txnkv.Client
 }
 
 func (t *txnkvShardedTxn) StartTS() uint64 { return t.tx.StartTS() }
@@ -74,28 +77,47 @@ func (t *txnkvShardedTxn) Commit(ctx context.Context) error {
 }
 func (t *txnkvShardedTxn) Rollback() error { return t.tx.Rollback() }
 
-func (t *txnkvShardedTxn) ScanPrefix(ctx context.Context, prefix []byte) ([][2][]byte, error) {
-	end := prefixEndKey(prefix)
-	it, err := t.tx.Iter(prefix, end)
-	if err != nil {
-		return nil, err
+// Iter creates a background backoffer with a fixed RPC timeout. Use a
+// snapshot at exactly this txn's StartTS and a scan-local transport so
+// cancellation does not change the caller's shared client.
+type scanStore struct {
+	*tikv.KVStore
+	ctx context.Context
+}
+
+func (s scanStore) GetTiKVClient() tikv.Client { return scanClient{s.KVStore.GetTiKVClient(), s.ctx} }
+
+type scanClient struct {
+	tikv.Client
+	scan context.Context
+}
+
+func (c scanClient) SendRequest(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
+	if c.scan.Err() != nil {
+		return nil, context.Canceled
 	}
-	defer it.Close()
-	var out [][2][]byte
-	for it.Valid() {
-		out = append(out, [2][]byte{slices.Clone(it.Key()), slices.Clone(it.Value())})
-		if err = it.Next(); err != nil {
-			return nil, err
-		}
+	timeout = min(timeout, time.Second)
+	if deadline, ok := c.scan.Deadline(); ok {
+		timeout = min(timeout, time.Until(deadline))
 	}
-	return out, nil
+	if timeout <= 0 {
+		return nil, context.Canceled
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	stop := context.AfterFunc(c.scan, cancel)
+	defer stop()
+	return c.Client.SendRequest(rpcCtx, addr, req, timeout)
 }
 
 func (t *txnkvShardedTxn) Walk(ctx context.Context, start, end []byte, visit func([]byte, []byte) bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	it, err := t.tx.Iter(start, end)
+	snap := txnsnapshot.NewTiKVSnapshot(scanStore{t.client.KVStore, ctx}, t.StartTS(), 0)
+	snap.SetScanBatchSize(16)
+	snap.SetKVReadTimeout(time.Second)
+	it, err := snap.Iter(start, end)
 	if err != nil {
 		return err
 	}

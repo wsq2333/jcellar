@@ -21,6 +21,9 @@ package mds
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -85,7 +88,7 @@ func testLateExpiry(t *testing.T, kv ShardedKV) {
 // Pause the first primary commit RPC. Prewrite locks are now installed.
 // Observe activation's own prewrite before releasing the old transaction.
 func testPrewriteBarrier(t *testing.T, kv ShardedKV) {
-	for _, op := range []string{"renew", "apply", "replay"} {
+	for _, op := range []string{"renew", "apply", "replay", "gc"} {
 		t.Run(op, func(t *testing.T) { testPrewriteOperation(t, kv, op) })
 	}
 }
@@ -147,6 +150,8 @@ func testPrewriteOperation(t *testing.T, kv ShardedKV, op string) {
 			_, err = old.Apply(ctx, "node", request("node", MarkReady))
 		case "replay":
 			_, err = old.Apply(ctx, "node", req)
+		case "gc":
+			_, err = old.sweepReceipts(ctx)
 		}
 		oldResult <- err
 	}()
@@ -190,4 +195,68 @@ func testPrewriteOperation(t *testing.T, kv ShardedKV, op string) {
 		t.Fatal(err)
 	}
 	t.Logf("%s CommitTS=%d activation CommitTS=%d", op, oldTS.Load(), newTS.Load())
+}
+
+// Explicit opt-in: writes a large disposable dataset and runs for minutes.
+func TestTiKVReceiptBacklog(t *testing.T) {
+	count, err := strconv.Atoi(os.Getenv("JCELLAR_GC_RECORDS"))
+	if err != nil || count != 100000 && count != 1000000 {
+		t.Skip("set JCELLAR_GC_RECORDS=100000 or 1000000")
+	}
+	kv := isolatedTiKV(t)
+	a, b := newGroup(t, kv)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Minute)
+	defer cancel()
+	expired := sweepFixture(time.Now().Add(-time.Hour))
+	insert := func(start, n int) error {
+		return runTiKVTxn(ctx, kv, true, func(tx ShardedTxn, _ time.Time) error {
+			for i := start; i < start+n; i++ {
+				if err := tx.Set(a.receiptKey(fmt.Sprintf("%010d", i)), expired); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	for i := 0; i < count; i += 500 {
+		if err = insert(i, 500); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := time.Now()
+	total, deleted := count, 0
+	l := a
+	for deleted < total {
+		begin := time.Now()
+		// Keep the offered rate independent of batch latency.
+		if due := count + int(time.Since(start)/(10*time.Millisecond)) - total; due > 0 {
+			if err = insert(total, due); err != nil {
+				t.Fatal(err)
+			}
+			total += due
+		}
+		page, err := l.sweepReceipts(ctx)
+		if err != nil || page.scanned > maxSweepRecords || page.bytes > maxSweepBytes || page.deleted > maxSweepDeletes {
+			t.Fatal(page, err)
+		}
+		deleted += page.deleted
+		if l == a && deleted >= count/2 {
+			l, err = b.Recover(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = a.sweepReceipts(ctx); !errors.Is(err, ErrFenced) {
+				t.Fatal(err)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(sweepInterval - time.Since(begin)):
+		}
+	}
+	if page, err := l.sweepReceipts(ctx); err != nil || page.scanned != 0 {
+		t.Fatal(page, err)
+	}
+	t.Logf("seed=%d total=%d deleted=%d elapsed=%v", count, total, deleted, time.Since(start))
 }

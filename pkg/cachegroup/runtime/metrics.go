@@ -25,11 +25,12 @@ import (
 	"net/http"
 	"time"
 
-	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
-	"github.com/wsq2333/jcellar/pkg/cachegroup/client"
-	"github.com/wsq2333/jcellar/pkg/cachegroup/node"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
+	"github.com/wsq2333/jcellar/pkg/cachegroup/client"
+	"github.com/wsq2333/jcellar/pkg/cachegroup/mds"
+	"github.com/wsq2333/jcellar/pkg/cachegroup/node"
 )
 
 func newMetrics() (*prometheus.Registry, prometheus.Registerer) {
@@ -191,4 +192,19 @@ func (o *observedRPC) ReadDirect(ctx context.Context, q cg.Request) ([]byte, err
 		o.delivered.WithLabelValues("direct").Add(float64(len(data)))
 	}
 	return data, err
+}
+
+func receiptMetrics(reg prometheus.Registerer, store any) {
+	s, ok := store.(interface{ ReceiptGCStats() mds.ReceiptStats })
+	if !ok {
+		return
+	}
+	reg.MustRegister(
+		prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "receipt_gc_bytes_total", Help: "Receipt key and value bytes processed."}, func() float64 { return float64(s.ReceiptGCStats().Bytes) }),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "receipt_gc_deleted_total", Help: "Expired receipts deleted."}, func() float64 { return float64(s.ReceiptGCStats().Deleted) }),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "receipt_gc_invalid_total", Help: "Malformed or oversized receipt encounters."}, func() float64 { return float64(s.ReceiptGCStats().Invalid) }),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "receipt_gc_failures_total", Help: "Failed receipt cleanup batches."}, func() float64 { return float64(s.ReceiptGCStats().Failures) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "receipt_gc_round_seconds", Help: "Wall time of the last completed receipt scan."}, func() float64 { return s.ReceiptGCStats().Round.Seconds() }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "receipt_gc_oldest_seconds", Help: "Maximum expiry lag in the last completed receipt scan."}, func() float64 { return s.ReceiptGCStats().Oldest.Seconds() }),
+	)
 }

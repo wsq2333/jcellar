@@ -241,6 +241,7 @@ func (c Config) serveReplica(ctx context.Context, k credentials, store haStore, 
 	}
 	r := &replica{haStore: store, peers: peers, cfg: c, hub: newWatchHub(), electionTimeout: electionTimeout}
 	reg, metrics := newMetrics()
+	receiptMetrics(metrics, store)
 	metrics.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "mds_leader_term", Help: "Local active leader term, zero on followers."}, func() float64 { return float64(r.identity().Term) }),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "revision", Help: "Last confirmed Ready projection."}, func() float64 {
 			if v := r.view.Load(); v != nil {

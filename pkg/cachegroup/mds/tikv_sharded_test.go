@@ -120,16 +120,6 @@ func (t *memShardedTxn) Delete(key []byte) error {
 	return nil
 }
 
-func (t *memShardedTxn) ScanPrefix(_ context.Context, prefix []byte) ([][2][]byte, error) {
-	var out [][2][]byte
-	for k, v := range t.snapshot {
-		if bytes.HasPrefix([]byte(k), prefix) {
-			out = append(out, [2][]byte{[]byte(k), slices.Clone(v)})
-		}
-	}
-	return out, nil
-}
-
 func (t *memShardedTxn) Walk(ctx context.Context, start, end []byte, visit func([]byte, []byte) bool) error {
 	data := t.snapshot
 	for _, k := range slices.Sorted(maps.Keys(data)) {
@@ -332,13 +322,13 @@ func TestTiKVShardedReceiptReplayAndSweep(t *testing.T) {
 
 	// Advance past receipt deadline -> bounded sweep removes expired receipt key.
 	cur = cur.Add(15 * time.Second)
-	if _, err = l.RenewAndExpire(ctx); err != nil {
+	if _, err = l.sweepReceipts(ctx); err != nil {
 		t.Fatal(err)
 	}
 	kv.mu.Lock()
 	_, exists := kv.data[string(s.receiptKey("req-1"))]
 	kv.mu.Unlock()
 	if exists {
-		t.Fatal("expected expired receipt to be swept by RenewAndExpire")
+		t.Fatal("expected expired receipt to be swept by receipt GC")
 	}
 }

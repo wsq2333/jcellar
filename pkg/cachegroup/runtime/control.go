@@ -350,6 +350,7 @@ func (c Config) ServeMDS(ctx context.Context) error {
 func (c Config) serveSingle(ctx context.Context, k credentials, l activeLeader, renewInterval time.Duration) error {
 	if c.MetricsListen != "" {
 		registry, metrics := newMetrics()
+		receiptMetrics(metrics, l)
 		var rev atomic.Uint64
 		metrics.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "revision", Help: "Last confirmed Ready projection."}, func() float64 { return float64(rev.Load()) }))
 		stop, err := c.serveMetrics(registry, nil)

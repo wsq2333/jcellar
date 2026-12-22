@@ -28,10 +28,7 @@ import (
 	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 )
 
-const (
-	shardedKeyPrefix       = "jcellar:cg:v2:tikv/"
-	maxReceiptSweepPerTick = 64
-)
+const shardedKeyPrefix = "jcellar:cg:v2:tikv/"
 
 // ShardedKV abstracts a transactional key-value backend (TiKV in production,
 // optimistic in-memory store in unit tests).
@@ -50,7 +47,6 @@ type ShardedTxn interface {
 	Get(ctx context.Context, key []byte) ([]byte, error)
 	Set(key, value []byte) error
 	Delete(key []byte) error
-	ScanPrefix(ctx context.Context, prefix []byte) ([][2][]byte, error)
 	// Walk borrows ordered pairs from the StartTS snapshot (excluding
 	// buffered writes). Stop on false. Do not retain the borrowed slices.
 	Walk(ctx context.Context, start, end []byte, visit func([]byte, []byte) bool) error
@@ -75,6 +71,7 @@ type shardedStoredReceipt = storedReceipt
 //	<prefix>/member/<nodeID>
 //	<prefix>/receipt/<reqID>
 //	<prefix>/fence/000..129
+//	<prefix>/meta/receipt-cursor
 type TiKVShardedStore struct {
 	kv           ShardedKV
 	cfg          Config
@@ -86,6 +83,7 @@ type TiKVShardedStore struct {
 	memberPrefix []byte
 	receiptPfx   []byte
 	slots        chan int
+	gc           receiptCounters
 }
 
 // TiKVShardedLeader holds the active term fence for one MDS process.
@@ -337,7 +335,7 @@ func (l *TiKVShardedLeader) Apply(ctx context.Context, caller string, m Mutation
 		}
 		if raw, err := tx.Get(ctx, l.receiptKey(m.RequestID)); err == nil {
 			var r shardedStoredReceipt
-			if json.Unmarshal(raw, &r) != nil {
+			if !decodeReceipt(raw, &r) {
 				return ErrCorrupt
 			}
 			if r.Until.After(now) {
@@ -407,25 +405,6 @@ func (l *TiKVShardedLeader) RenewAndExpire(ctx context.Context) (int, error) {
 			return err
 		}
 
-		// Bounded lazy sweep of expired receipts.
-		receipts, err := tx.ScanPrefix(ctx, l.receiptPfx)
-		if err != nil {
-			return err
-		}
-		swept := 0
-		for _, kv := range receipts {
-			if swept >= maxReceiptSweepPerTick {
-				break
-			}
-			var r shardedStoredReceipt
-			if json.Unmarshal(kv[1], &r) == nil && !r.Until.After(now) {
-				if err = tx.Delete(kv[0]); err != nil {
-					return err
-				}
-				swept++
-			}
-		}
-
 		if pu := l.protectUntil.Load(); pu != nil && time.Now().Before(*pu) {
 			return nil
 		}
@@ -484,6 +463,10 @@ func (l *TiKVShardedLeader) Run(ctx context.Context, interval time.Duration) err
 	}
 	until := time.Now().Add(l.cfg.Lease)
 	l.protectUntil.Store(&until)
+	gcCtx, stopGC := context.WithCancel(ctx)
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); l.runReceiptGC(gcCtx) }()
+	defer func() { stopGC(); <-stopped }()
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {

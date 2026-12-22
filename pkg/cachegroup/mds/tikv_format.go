@@ -308,6 +308,12 @@ func (s *TiKVShardedStore) validateGroup(ctx context.Context, tx ShardedTxn, leg
 		if count != 0 || leader.Frozen {
 			return leader, ErrCorrupt
 		}
+		if _, e := tx.Get(ctx, s.cursorKey()); !s.kv.IsNotFound(e) {
+			if e != nil {
+				return leader, e
+			}
+			return leader, ErrCorrupt
+		}
 	} else if count != sweepSlot+1 {
 		return leader, ErrCorrupt
 	}

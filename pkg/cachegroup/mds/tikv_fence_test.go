@@ -86,7 +86,7 @@ func TestTiKVSnapshotIsolationModel(t *testing.T) {
 
 func TestTiKVShardedCommitBarrier(t *testing.T) { testCommitBarrier(t, newMemShardedKV()) }
 func testCommitBarrier(t *testing.T, kv ShardedKV) {
-	for _, op := range []string{"renew", "apply", "replay", "tick"} {
+	for _, op := range []string{"renew", "apply", "replay", "tick", "gc"} {
 		t.Run(op, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
@@ -114,6 +114,8 @@ func testCommitBarrier(t *testing.T, kv ShardedKV) {
 				_, err = old.Apply(ctx, "node", req)
 			case "tick":
 				_, err = old.RenewAndExpire(ctx)
+			case "gc":
+				_, err = old.sweepReceipts(ctx)
 			}
 			if !errors.Is(err, ErrFenced) || next == nil || next.Term() != 2 {
 				t.Fatal("late commit", op, err)
