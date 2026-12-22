@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
@@ -263,9 +264,8 @@ func TestTiKVShardedFencingAndSingleTxnTick(t *testing.T) {
 		t.Fatalf("expected RenewAndExpire to execute 1 txn, executed %d", delta)
 	}
 
-	// Bypass local protectUntil and advance past lease to verify expiry updates snapshot.
-	past := time.Now().Add(-time.Second)
-	l1.protectUntil.Store(&past)
+	// End the local grace period before advancing the transaction clock.
+	l1.grace.until = time.Time{}
 	cur = cur.Add(20 * time.Second)
 	expired, err := l1.RenewAndExpire(ctx)
 	if err != nil || expired != 1 {
@@ -331,4 +331,77 @@ func TestTiKVShardedReceiptReplayAndSweep(t *testing.T) {
 	if exists {
 		t.Fatal("expected expired receipt to be swept by receipt GC")
 	}
+}
+
+func TestTiKVShardedSameTermGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		kv := newMemShardedKV()
+		kv.nowFn = time.Now
+		a, b := newGroup(t, kv)
+		ctx := t.Context()
+		for _, id := range []string{"lost", "live"} {
+			for _, op := range []Operation{Register, MarkReady} {
+				if _, err := a.Apply(ctx, id, request(id, op)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		// A late first listen still grants a full lease. Subsequent ten-second
+		// runs must not keep the lost member alive for another fifteen seconds.
+		time.Sleep(2 * a.cfg.Lease)
+		for i := 1; i <= 5; i++ {
+			if err := a.Renew(ctx, "live", 1, uint64(i)); err != nil {
+				t.Fatal(err)
+			}
+			run, stop := context.WithTimeout(ctx, 10*time.Second)
+			err := a.Run(run, 2*time.Second)
+			stop()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal(err)
+			}
+			snapshot, err := a.Snapshot(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i == 1 {
+				if snapshot.Revision != 3 || len(snapshot.Members) != 2 {
+					t.Fatal("first listen lost its lease", snapshot)
+				}
+			} else if snapshot.Revision != 4 || len(snapshot.Members) != 1 || snapshot.Members[0].NodeID != "live" {
+				t.Fatal(i, snapshot)
+			}
+			a, err = a.Recover(ctx)
+			if err != nil || a.Term() != 1 {
+				t.Fatal("same term recovery", err)
+			}
+		}
+		// A new term gets protection even for a member already past its lease.
+		time.Sleep(2 * a.cfg.Lease)
+		next, err := b.Recover(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !next.grace.active(next.Term()) {
+			t.Fatal("missing takeover grace")
+		}
+		if n, err := next.RenewAndExpire(ctx); err != nil || n != 0 {
+			t.Fatal(n, err)
+		}
+	})
+}
+
+func TestTiKVGraceIgnoresLateTerm(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var grace termGrace
+		grace.protect(2, time.Second, false)
+		time.Sleep(500 * time.Millisecond)
+		grace.protect(1, time.Minute, true)
+		if !grace.active(2) {
+			t.Fatal("old handle displaced current term")
+		}
+		time.Sleep(500 * time.Millisecond)
+		if grace.active(2) {
+			t.Fatal("late start extended current term")
+		}
+	})
 }

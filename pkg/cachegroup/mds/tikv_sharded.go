@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"math"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -84,13 +83,13 @@ type TiKVShardedStore struct {
 	receiptPfx   []byte
 	slots        chan int
 	gc           receiptCounters
+	grace        termGrace
 }
 
 // TiKVShardedLeader holds the active term fence for one MDS process.
 type TiKVShardedLeader struct {
 	*TiKVShardedStore
-	term         uint64
-	protectUntil atomic.Pointer[time.Time]
+	term uint64
 }
 
 // NewShardedStore creates a prefix-sharded MDS store backed by kv.
@@ -259,8 +258,7 @@ func (s *TiKVShardedStore) Member(ctx context.Context, id string) (m cg.MemberRe
 
 func (s *TiKVShardedStore) newLeader(term uint64) *TiKVShardedLeader {
 	l := &TiKVShardedLeader{TiKVShardedStore: s, term: term}
-	until := time.Now().Add(s.cfg.Lease)
-	l.protectUntil.Store(&until)
+	s.grace.protect(term, s.cfg.Lease, false)
 	return l
 }
 
@@ -405,7 +403,7 @@ func (l *TiKVShardedLeader) RenewAndExpire(ctx context.Context) (int, error) {
 			return err
 		}
 
-		if pu := l.protectUntil.Load(); pu != nil && time.Now().Before(*pu) {
+		if l.grace.active(l.term) {
 			return nil
 		}
 		members, err := l.readMembers(ctx, tx)
@@ -461,8 +459,7 @@ func (l *TiKVShardedLeader) Run(ctx context.Context, interval time.Duration) err
 	if interval <= 0 || interval >= l.cfg.Lease || interval >= l.cfg.TakeoverWindow {
 		return cg.Invalid
 	}
-	until := time.Now().Add(l.cfg.Lease)
-	l.protectUntil.Store(&until)
+	l.grace.protect(l.term, l.cfg.Lease, true)
 	gcCtx, stopGC := context.WithCancel(ctx)
 	stopped := make(chan struct{})
 	go func() { defer close(stopped); l.runReceiptGC(gcCtx) }()

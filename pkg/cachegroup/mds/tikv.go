@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -38,12 +37,11 @@ type TiKVStore struct {
 	cfg      Config
 	instance string
 	key      []byte
+	grace    termGrace
 }
 type TiKVLeader struct {
 	*TiKVStore
 	term uint64
-	// Local monotonic deadline, independent of the takeover transaction's StartTS.
-	protectUntil atomic.Pointer[time.Time]
 }
 
 func NewTiKVStore(client *txnkv.Client, cfg Config) (*TiKVStore, error) {
@@ -58,7 +56,7 @@ func NewTiKVStore(client *txnkv.Client, cfg Config) (*TiKVStore, error) {
 			return nil, cg.Invalid
 		}
 	}
-	return &TiKVStore{client, cfg, uuid.NewString(), singleKey(cfg.GroupID)}, nil
+	return &TiKVStore{client: client, cfg: cfg, instance: uuid.NewString(), key: singleKey(cfg.GroupID)}, nil
 }
 
 // txn runs the decision again on a write conflict. An ambiguous commit is
@@ -141,8 +139,7 @@ func (s *TiKVStore) Snapshot(ctx context.Context) (ss cg.TopologySnapshot, err e
 }
 func (s *TiKVStore) leader(term uint64) *TiKVLeader {
 	l := &TiKVLeader{TiKVStore: s, term: term}
-	until := time.Now().Add(s.cfg.Lease)
-	l.protectUntil.Store(&until)
+	s.grace.protect(term, s.cfg.Lease, false)
 	return l
 }
 
@@ -310,7 +307,7 @@ func (l *TiKVLeader) Expire(ctx context.Context) (int, error) {
 	err := l.update(ctx, func(g *groupState, now time.Time) error {
 		count = 0
 		// Check only after update has fenced stale writers, even during grace.
-		if time.Now().Before(*l.protectUntil.Load()) {
+		if l.grace.active(l.term) {
 			return nil
 		}
 		for id, m := range g.Members {
@@ -343,8 +340,7 @@ func (l *TiKVLeader) Run(ctx context.Context, interval time.Duration) error {
 		return cg.Invalid
 	}
 	// Run starts after listen. Protect manual scans as well as the loop.
-	until := time.Now().Add(l.cfg.Lease)
-	l.protectUntil.Store(&until)
+	l.grace.protect(l.term, l.cfg.Lease, true)
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {

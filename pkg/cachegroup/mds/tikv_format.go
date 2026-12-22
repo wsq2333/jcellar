@@ -26,10 +26,39 @@ import (
 	"math"
 	"math/rand/v2"
 	"slices"
+	"sync"
 	"time"
 
 	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 )
+
+// termGrace belongs to one store (one process identity), not to the
+// short-lived leader handles recreated after a failed tick.
+type termGrace struct {
+	mu      sync.Mutex
+	term    uint64
+	until   time.Time
+	started bool
+}
+
+func (g *termGrace) protect(term uint64, lease time.Duration, starting bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	// Give manual scans a lease after acquisition, then one full lease
+	// after the listener starts. Retries cannot move either deadline.
+	if term < g.term || term == g.term && (!starting || g.started) {
+		return
+	}
+	g.term = term
+	g.started = starting
+	g.until = time.Now().Add(lease)
+}
+
+func (g *termGrace) active(term uint64) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return term == g.term && time.Now().Before(g.until)
+}
 
 type storedReceipt struct {
 	Digest  [32]byte

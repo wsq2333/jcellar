@@ -71,7 +71,7 @@ func testLateExpiry(t *testing.T, kv ShardedKV) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	a.protectUntil.Store(nil)
+	a.grace.until = time.Time{}
 	a.kv = &commitHook{kv, func(ctx context.Context, tx ShardedTxn) error {
 		if _, e := b.Recover(ctx); e != nil {
 			t.Fatal(e)

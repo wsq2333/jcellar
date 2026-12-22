@@ -251,7 +251,7 @@ func TestTiKVShardedExpiryRechecksRenewal(t *testing.T) {
 	}
 	future := kv.nowFn().Add(16 * time.Second)
 	kv.nowFn = func() time.Time { return future }
-	l.protectUntil.Store(nil)
+	l.grace.until = time.Time{}
 	l.kv = &commitHook{kv, func(ctx context.Context, tx ShardedTxn) error {
 		if err := l.Renew(ctx, "a", 1, 1); err != nil {
 			t.Fatal(err)

@@ -248,3 +248,65 @@ func TestTiKVLeaseAfterTakeover(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+func TestTiKVSingleSameTermGrace(t *testing.T) {
+	kv := isolatedTiKV(t)
+	cfg := shardedCfg(cg.RingSpecV1)
+	cfg.GroupID = uuid.NewString()
+	cfg.Lease = time.Second
+	cfg.TakeoverWindow = 500 * time.Millisecond
+	store, err := NewTiKVStore(kv.client, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	prepare, err := store.PrepareElection(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := prepare(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"lost", "live"} {
+		for _, op := range []Operation{Register, MarkReady} {
+			if _, err = l.Apply(ctx, id, request(id, op)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var deadline time.Time
+	for i := 1; i <= 6; i++ {
+		// Stop before the first tick; drive expiry explicitly after recovery.
+		run, stop := context.WithTimeout(ctx, 10*time.Millisecond)
+		err = l.Run(run, 250*time.Millisecond)
+		stop()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			deadline = l.grace.until
+		}
+		if l.grace.until != deadline {
+			t.Fatal("grace renewed on reentry")
+		}
+		time.Sleep(cfg.Lease / 2)
+		l, err = store.Recover(ctx)
+		if err != nil || l.Term() != 1 {
+			t.Fatal("same term recovery", err)
+		}
+		if err = l.Renew(ctx, "live", 1, uint64(i)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = l.Expire(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if i >= 3 {
+			snap, e := l.Snapshot(ctx)
+			if e != nil || snap.Revision != 4 || len(snap.Members) != 1 || snap.Members[0].NodeID != "live" {
+				t.Fatal(snap, e)
+			}
+		}
+	}
+}
