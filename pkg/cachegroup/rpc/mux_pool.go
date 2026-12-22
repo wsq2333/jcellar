@@ -32,6 +32,7 @@ import (
 
 // MuxPoolConfig tunes per-node multiplexed mTLS connections.
 type MuxPoolConfig struct {
+	MaxWriteBytes     int           // Per connection, including socket writes (default 32 MiB)
 	ConnsPerNode      int           // Persistent mTLS connections per (NodeID, Gen, Addr) (default 2)
 	MaxStreamsPerConn int           // Concurrent streams per connection (default 256)
 	DialTimeout       time.Duration // TCP + mTLS dial timeout (default 10s)
@@ -99,7 +100,7 @@ func newMuxConn(p *MuxPool, key connKey, conn net.Conn, peer auth.Peer) *muxConn
 		key:     key,
 		conn:    conn,
 		peer:    peer,
-		writer:  newPriorityWriter(conn, p.cfg.WriteTimeout, p.cfg.MaxStreamsPerConn*2),
+		writer:  newPriorityWriter(conn, p.cfg.WriteTimeout, p.cfg.MaxStreamsPerConn*2, p.cfg.MaxWriteBytes),
 		pending: make(map[uint64]*pendingStream),
 		done:    make(chan struct{}),
 	}
@@ -149,8 +150,8 @@ func (c *muxConn) abort(id uint64, st cg.Status, reset bool) {
 	}
 	c.finishLocked(id, st)
 	c.mu.Unlock()
-	if ps != nil && reset {
-		c.writer.sendBestEffort(FrameHeader{Op: ps.op, Flags: FlagReset | FlagEndStream, StreamID: id}, nil)
+	if ps != nil && reset && !c.writer.sendHeader(FrameHeader{Op: ps.op, Flags: FlagReset | FlagEndStream, StreamID: id}) {
+		c.fail(cg.Unavailable)
 	}
 }
 
@@ -566,7 +567,7 @@ func (p *MuxPool) doCall(ctx context.Context, key connKey, op Op, deadline time.
 		StreamID:       streamID,
 		DeadlineUnixMs: deadline.UnixMilli(),
 	}
-	if err := mc.writer.sendChunked(ctx, hdr, body); err != nil {
+	if sent, err := mc.writer.sendChunked(ctx, hdr, body, false); err != nil {
 		st := cg.Unavailable
 		switch {
 		case errors.Is(err, context.DeadlineExceeded):
@@ -578,7 +579,7 @@ func (p *MuxPool) doCall(ctx context.Context, key connKey, op Op, deadline time.
 		case errors.Is(err, cg.Busy):
 			st = cg.Busy
 		}
-		mc.abort(streamID, st, true)
+		mc.abort(streamID, st, sent || st != cg.Busy)
 	} else {
 		select {
 		case <-ps.done:

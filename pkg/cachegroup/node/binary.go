@@ -29,16 +29,17 @@ type binaryAdapter struct {
 	n *Node
 }
 
-func (a binaryAdapter) HandlePOSIX(ctx context.Context, peer auth.Peer, r cg.Request) cg.Reply {
-	if a.n.mode == ModeKVCache {
-		return answer(cg.Unsupported)
-	}
+func (a binaryAdapter) BeginResponse() func() {
 	a.n.mu.Lock()
-	if !a.n.draining && !a.n.closed {
-		a.n.wg.Add(1)
-		defer a.n.wg.Done()
+	defer a.n.mu.Unlock()
+	if a.n.closed || a.n.draining {
+		return nil
 	}
-	a.n.mu.Unlock()
+	a.n.wg.Add(1)
+	return a.n.wg.Done
+}
+
+func (a binaryAdapter) HandlePOSIX(ctx context.Context, peer auth.Peer, r cg.Request) cg.Reply {
 	return a.n.Handle(ctx, peer, r)
 }
 

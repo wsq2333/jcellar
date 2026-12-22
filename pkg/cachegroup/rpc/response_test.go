@@ -113,7 +113,7 @@ func TestDeniedWinsBeforeRegistrationAndDuringSend(t *testing.T) {
 	// the TLS rejection path closes the connection.
 	sent := make(chan error, 1)
 	go func() {
-		sent <- c.writer.sendFrame(t.Context(), FrameHeader{Op: ps.op, StreamID: 1, Flags: FlagEndStream}, []byte("request"))
+		sent <- c.writer.sendFrame(t.Context(), FrameHeader{Op: ps.op, StreamID: 1, Flags: FlagEndStream}, []byte("request"), false)
 	}()
 	var header [HeaderSize]byte
 	_ = b.SetReadDeadline(time.Now().Add(time.Second))

@@ -133,6 +133,31 @@ func TestNodeRPCOverTLS(t *testing.T) {
 	call(a, cg.ReadCached, cg.Denied, "")
 }
 
+type pausedListener struct {
+	net.Listener
+	pause            atomic.Bool
+	entered, release chan struct{}
+}
+type pausedConn struct {
+	net.Conn
+	l *pausedListener
+}
+
+func (l *pausedListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &pausedConn{c, l}, nil
+}
+func (c *pausedConn) Write(p []byte) (int, error) {
+	if c.l.pause.CompareAndSwap(true, false) {
+		close(c.l.entered)
+		<-c.l.release
+	}
+	return c.Conn.Write(p)
+}
+
 func TestNodeServeBinaryOverTLS(t *testing.T) {
 	server, a, b := auth.NodeRPCPolicies(t)
 	n, err := node.Open(node.Config{
@@ -151,7 +176,8 @@ func TestNodeServeBinaryOverTLS(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- n.ServeBinary(ctx, l, rpc.ServerConfig{MaxConns: 32, MaxInFlight: 16}) }()
+	gate := &pausedListener{Listener: l, entered: make(chan struct{}), release: make(chan struct{})}
+	go func() { done <- n.ServeBinary(ctx, gate, rpc.ServerConfig{MaxConns: 32, MaxInFlight: 16}) }()
 	defer func() {
 		cancel()
 		if err := <-done; err != nil {
@@ -183,5 +209,44 @@ func TestNodeServeBinaryOverTLS(t *testing.T) {
 	r.Operation = cg.ReadThrough
 	if rep := poolA.Call(ctx, m, r); rep.Status != cg.Denied {
 		t.Fatalf("expected Denied for unauthorized peer, got %s", rep.Status)
+	}
+
+	// Both sessions are warm. Pause the next response inside the TLS socket.
+	gate.pause.Store(true)
+	defer func() {
+		select {
+		case <-gate.release:
+		default:
+			close(gate.release)
+		}
+	}()
+	r.Operation = cg.ReadCached
+	reply := make(chan cg.Reply, 1)
+	go func() { reply <- poolB.Call(ctx, m, r) }()
+	select {
+	case <-gate.entered:
+	case <-time.After(time.Second):
+		t.Fatal("response was not written")
+	}
+	n.Drain()
+	drained := make(chan struct{})
+	go func() { n.WaitDrained(); close(drained) }()
+	select {
+	case <-drained:
+		t.Fatal("drain returned during write")
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(gate.release)
+	if rep := <-reply; rep.Status != cg.Miss {
+		t.Fatal(rep)
+	}
+	select {
+	case <-drained:
+	case <-time.After(time.Second):
+		t.Fatal("drain did not finish")
+	}
+	r.Operation = cg.ReadThrough
+	if rep := poolA.Call(ctx, m, r); rep.Status != cg.Denied {
+		t.Fatal("drain masked denial", rep)
 	}
 }

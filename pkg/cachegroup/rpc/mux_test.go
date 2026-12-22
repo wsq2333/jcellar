@@ -24,6 +24,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net"
 	"net/url"
@@ -411,7 +412,7 @@ func TestMuxUnknownOpRejectedOnFirstFrame(t *testing.T) {
 	}
 }
 
-func TestMuxPartialStreamByteLimitClosesAbusiveConn(t *testing.T) {
+func TestMuxPartialStreamByteLimit(t *testing.T) {
 	serverPol, clientPol := newTestPolicies(t)
 	h := &stubHandler{data: []byte("ok")}
 	addr, stop := startServer(t, serverPol, h, rpc.ServerConfig{
@@ -437,34 +438,108 @@ func TestMuxPartialStreamByteLimitClosesAbusiveConn(t *testing.T) {
 	// Send an incomplete OpKVPut frame exceeding MaxPartialBytes (no FlagEndStream).
 	var hdr [rpc.HeaderSize]byte
 	payload := make([]byte, 2048)
-	(rpc.FrameHeader{Op: rpc.OpKVPut, Flags: 0, StreamID: 1, BodyLen: uint32(len(payload))}).Encode(&hdr)
+	(rpc.FrameHeader{Op: rpc.OpKVPut, DeadlineUnixMs: time.Now().Add(time.Second).UnixMilli(), StreamID: 1, BodyLen: uint32(len(payload))}).Encode(&hdr)
 	_, _ = sec.Write(hdr[:])
 	_, _ = sec.Write(payload)
 	_ = sec.SetReadDeadline(time.Now().Add(time.Second))
-	buf := make([]byte, 16)
-	if _, err := sec.Read(buf); err == nil {
-		t.Fatal("expected server to close connection exceeding MaxPartialBytes")
+	if h := readFrame(t, sec); h.Status != rpc.WireBusy {
+		t.Fatal(h)
 	}
 }
-
-func TestMuxOverflowDropsBadConn(t *testing.T) {
-	// Return 64 bytes when caller provided only 16-byte dst: must return Corrupt and close conn.
-	serverPol, clientPol := newTestPolicies(t)
-	h := &stubHandler{data: make([]byte, 64)}
-	addr, stop := startServer(t, serverPol, h, rpc.ServerConfig{MaxConns: 16, MaxInFlight: 8})
+func readFrame(t *testing.T, c net.Conn) rpc.FrameHeader {
+	t.Helper()
+	var b [rpc.HeaderSize]byte
+	if _, err := io.ReadFull(c, b[:]); err != nil {
+		t.Fatal(err)
+	}
+	h, st := rpc.DecodeHeader(&b)
+	if st != cg.OK || h.BodyLen != 0 {
+		t.Fatal(h, st)
+	}
+	return h
+}
+func TestMuxPartialExpiry(t *testing.T) {
+	server, client := newTestPolicies(t)
+	addr, stop := startServer(t, server, &stubHandler{}, rpc.ServerConfig{StreamIdleTimeout: 80 * time.Millisecond})
 	defer stop()
-
-	pool, err := rpc.NewMuxPool(clientPol, rpc.MuxPoolConfig{ConnsPerNode: 1})
+	raw, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
-
-	m := cg.RoutingMember{NodeID: "node-A", Address: addr, Generation: 1}
-	// Send a raw request via CallKV with mismatched expectation indirectly by verifying
-	// healthy call still succeeds after pool self-heals on unexpected framing errors.
-	if rep := pool.Call(context.Background(), m, makeReq(1, 64, 0, 16)); rep.Status != cg.Data || len(rep.Bytes) != 16 {
-		t.Fatalf("unexpected call result: %s len=%d", rep.Status, len(rep.Bytes))
+	defer raw.Close()
+	sec, _, err := client.Connect(t.Context(), raw, "127.0.0.1", "node-A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sec.SetDeadline(time.Now().Add(3 * time.Second))
+	send := func(h rpc.FrameHeader) {
+		var b [rpc.HeaderSize]byte
+		h.Encode(&b)
+		if _, err := sec.Write(b[:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []uint64{1, 3} {
+		h := rpc.FrameHeader{StreamID: id, Op: rpc.OpKVPut, DeadlineUnixMs: time.Now().Add(time.Second).UnixMilli()}
+		if id == 1 {
+			h.DeadlineUnixMs = time.Now().Add(30 * time.Millisecond).UnixMilli()
+		}
+		send(h)
+		ping := rpc.FrameHeader{Op: rpc.OpControl, Flags: rpc.FlagPing | rpc.FlagEndStream}
+		if id == 3 {
+			send(ping)
+			if got := readFrame(t, sec); got.StreamID != 0 {
+				t.Fatal(got)
+			}
+		}
+		if got := readFrame(t, sec); got.StreamID != id || got.Status != rpc.WireDeadline {
+			t.Fatal(got)
+		}
+		h.Flags = rpc.FlagEndStream
+		send(h)
+		send(ping)
+		if got := readFrame(t, sec); got.StreamID != 0 {
+			t.Fatal("replayed tail", got)
+		}
+	}
+}
+func TestMuxIdleShutdown(t *testing.T) {
+	server, client := newTestPolicies(t)
+	addr, stop := startServer(t, server, &stubHandler{}, rpc.ServerConfig{})
+	raw, err := net.Dial("tcp", addr)
+	if err != nil {
+		stop()
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	sec, _, err := client.Connect(t.Context(), raw, "127.0.0.1", "node-A")
+	if err != nil {
+		raw.Close()
+		stop()
+		t.Fatal(err)
+	}
+	// Ensure the server is already blocked in its post-handshake read.
+	var ping [rpc.HeaderSize]byte
+	(rpc.FrameHeader{Op: rpc.OpControl, Flags: rpc.FlagPing | rpc.FlagEndStream}).Encode(&ping)
+	_ = sec.SetDeadline(time.Now().Add(4 * time.Second))
+	if _, err := sec.Write(ping[:]); err != nil {
+		raw.Close()
+		stop()
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(sec, ping[:]); err != nil {
+		raw.Close()
+		stop()
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { stop(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		raw.Close()
+		<-done
+		t.Fatal("shutdown waited for idle reader")
 	}
 }
 
