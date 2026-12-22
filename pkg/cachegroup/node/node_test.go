@@ -192,35 +192,24 @@ func TestAdmissionAndQueuedRevocation(t *testing.T) {
 	check(t, receive(t, r), cg.Data, "oo")
 }
 
-type stalledDisk struct {
-	store
-	entered chan struct{}
-	release chan struct{}
-}
-
-func (d *stalledDisk) publish(block, []byte) error {
-	close(d.entered)
-	<-d.release
-	return syscall.ENOSPC
-}
 func TestDiskFullDoesNotHoldRead(t *testing.T) {
 	n, s := fixture(t)
-	d := &stalledDisk{n.disk, make(chan struct{}), make(chan struct{})}
-	n.disk = d
+	entered, release := make(chan struct{}), make(chan struct{})
+	n.owned.disks[0].createTemp = func(string, string) (stagingFile, error) { close(entered); <-release; return nil, syscall.ENOSPC }
 	defer func() {
 		select {
-		case <-d.release:
+		case <-release:
 		default:
-			close(d.release)
+			close(release)
 		}
 	}()
 	r := async(n, context.Background(), request(cg.ReadThrough, 1))
 	receive(t, s.calls).reply <- []byte("abcd")
-	receive(t, d.entered)
+	receive(t, entered)
 	check(t, receive(t, r), cg.Data, "bc")
 	check(t, handle(n, request(cg.ReadCached, 1)), cg.Miss, "")
 	check(t, handle(n, request(cg.ReadThrough, 1)), cg.Data, "bc")
-	close(d.release)
+	close(release)
 	wait(t, func() bool { return empty(n) })
 	check(t, handle(n, request(cg.SubmitLoad, 1)), cg.Busy, "")
 	check(t, handle(n, request(cg.ReadCached, 1)), cg.Miss, "")
@@ -635,4 +624,16 @@ func TestEOFBeforeReply(t *testing.T) {
 			t.Errorf("%s: %s", op, got.Status)
 		}
 	}
+}
+
+type stalledDisk struct {
+	store
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (d *stalledDisk) publishContext(context.Context, block, []byte) error {
+	close(d.entered)
+	<-d.release
+	return syscall.ENOSPC
 }

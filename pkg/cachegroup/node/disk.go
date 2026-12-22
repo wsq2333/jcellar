@@ -19,6 +19,7 @@ package node
 
 import (
 	"container/list"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -51,7 +52,9 @@ func (b block) id() string {
 }
 
 // On-disk v2 format (JCB2):
-//   [magic: 4B "JCB2"] [id: 64B hex] [payload: blockLen B] [crc32c: numSub*4 B]
+//
+//	[magic: 4B "JCB2"] [id: 64B hex] [payload: blockLen B] [crc32c: numSub*4 B]
+//
 // Each 64 KiB sub-block has a Castagnoli CRC32C checksum so range reads only
 // fetch and verify the overlapping sub-blocks instead of the full block.
 const (
@@ -112,20 +115,33 @@ type entry struct {
 	size int64
 }
 
+type stagingFile interface {
+	io.WriteCloser
+	Name() string
+}
+
+type publication struct {
+	prior    *list.Element
+	reserved int64
+	corrupt  bool
+}
+
 type disk struct {
-	root       string
-	tmpDir     string
-	mode       Mode
-	lock       *flock.Flock
-	limit      int64
-	unhealthy  atomic.Bool
-	removeFile func(string) error // defaults to os.Remove; overridden in fault-injection tests
-	renameFile func(string, string) error
-	shardLocks [numShards]sync.Mutex // serializes per-key namespace changes without blocking unrelated keys
-	mu         sync.Mutex            // protects index, LRU, and used bytes
-	used       int64
-	entries    map[string]*list.Element
-	lru        list.List
+	root           string
+	tmpDir         string
+	mode           Mode
+	lock           *flock.Flock
+	limit          int64
+	unhealthy      atomic.Bool
+	removeFile     func(string) error // defaults to os.Remove; overridden in fault-injection tests
+	renameFile     func(string, string) error
+	shardLocks     [numShards]sync.Mutex // serializes per-key namespace changes without blocking unrelated keys
+	mu             sync.Mutex            // protects index, LRU, and used bytes
+	used, reserved int64
+	publishing     map[string]*publication
+	createTemp     func(string, string) (stagingFile, error)
+	entries        map[string]*list.Element
+	lru            list.List
 }
 
 func openDisk(root string, limit int64) (*disk, error) {
@@ -163,6 +179,8 @@ func openDiskWithMode(root string, limit int64, mode Mode) (*disk, error) {
 		removeFile: os.Remove,
 		renameFile: os.Rename,
 		entries:    make(map[string]*list.Element),
+		publishing: make(map[string]*publication),
+		createTemp: func(dir, pattern string) (stagingFile, error) { return os.CreateTemp(dir, pattern) },
 	}
 	if err = d.recover(); err != nil {
 		_ = lock.Unlock()
@@ -222,7 +240,7 @@ func (d *disk) recover() error {
 	for _, f := range saved {
 		d.insert(f.Name(), f.Size())
 	}
-	return d.makeSpace(0)
+	return d.reserve(context.Background(), nil, 0)
 }
 
 func (d *disk) insert(id string, size int64) {
@@ -256,30 +274,63 @@ func (d *disk) remove(id string, expected *list.Element) error {
 	return nil
 }
 
-func (d *disk) makeSpace(n int64) error {
-	if n > d.limit {
-		return cg.Busy
-	}
+// reserve atomically checks and charges growth. A nil publication is used
+// for startup trimming. Never wait on a shard lock while holding d.mu.
+func (d *disk) reserve(ctx context.Context, p *publication, n int64) error {
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		d.mu.Lock()
-		fits := n <= d.limit-d.used
-		old := d.lru.Front()
-		d.mu.Unlock()
-		if fits {
+		if n <= d.limit-d.used-d.reserved {
+			if p != nil {
+				p.reserved = n
+				d.reserved += n
+			}
+			d.mu.Unlock()
 			return nil
 		}
-		if old == nil {
-			return cg.Busy
+		d.mu.Unlock()
+		// Recovery is single-threaded. A zero-length file still counts
+		// as progress if its entry was actually removed.
+		var before int
+		if p == nil {
+			before = d.lru.Len()
 		}
-		id := old.Value.(entry).id
-		sl := &d.shardLocks[shardIndex(id)]
-		sl.Lock()
-		err := d.remove(id, old)
-		sl.Unlock()
+		_, err := d.evictOne()
 		if err != nil {
 			return err
 		}
+		if p == nil && d.lru.Len() >= before {
+			return cg.Invalid
+		}
 	}
+}
+
+func (d *disk) evictOne() (int64, error) {
+	d.mu.Lock()
+	old := d.lru.Front()
+	for old != nil && d.publishing[old.Value.(entry).id] != nil {
+		old = old.Next()
+	}
+	d.mu.Unlock()
+	if old == nil {
+		return 0, cg.Busy
+	}
+	victim := old.Value.(entry)
+	sl := &d.shardLocks[shardIndex(victim.id)]
+	sl.Lock()
+	defer sl.Unlock()
+	d.mu.Lock()
+	eligible := d.entries[victim.id] == old && d.publishing[victim.id] == nil
+	d.mu.Unlock()
+	if !eligible {
+		return 0, nil
+	} // another writer made progress; recheck quota
+	if err := d.remove(victim.id, old); err != nil {
+		return 0, err
+	}
+	return victim.size, nil
 }
 
 func (d *disk) markIfIOErr(err error) {
@@ -427,15 +478,23 @@ func (d *disk) readRangeByID(id string, b block, r cg.BlockRange) ([]byte, cg.St
 func (d *disk) evictCorrupt(id string, e *list.Element) {
 	sl := &d.shardLocks[shardIndex(id)]
 	sl.Lock()
+	d.mu.Lock()
+	if p := d.publishing[id]; p != nil && p.prior == e {
+		p.corrupt = true
+		d.mu.Unlock()
+		sl.Unlock()
+		return
+	}
+	d.mu.Unlock()
 	_ = d.remove(id, e)
 	sl.Unlock()
 }
 
 func (d *disk) publish(b block, data []byte) error {
-	return d.publishByID(b.id(), b, data)
+	return d.publishByID(context.Background(), b.id(), b, data)
 }
 
-func (d *disk) publishByID(id string, b block, data []byte) error {
+func (d *disk) publishByID(ctx context.Context, id string, b block, data []byte) error {
 	if d.unhealthy.Load() {
 		return cg.Unavailable
 	}
@@ -447,76 +506,133 @@ func (d *disk) publishByID(id string, b block, data []byte) error {
 		return cg.Busy
 	}
 
-	// Write header, payload, and CRC32C trailer completely outside locks.
+	sl := &d.shardLocks[shardIndex(id)]
+	sl.Lock()
+	d.mu.Lock()
+	if d.publishing[id] != nil {
+		d.mu.Unlock()
+		sl.Unlock()
+		return cg.Busy
+	}
+	p := &publication{prior: d.entries[id]}
+	d.publishing[id] = p
+	d.mu.Unlock()
+	sl.Unlock()
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		sl.Lock()
+		defer sl.Unlock()
+		d.mu.Lock()
+		d.reserved -= p.reserved
+		delete(d.publishing, id)
+		d.mu.Unlock()
+		if p.corrupt {
+			_ = d.remove(id, p.prior)
+		}
+	}()
+	growth := size
+	if p.prior != nil {
+		growth = max(0, size-p.prior.Value.(entry).size)
+	}
+	if err := d.reserve(ctx, p, growth); err != nil {
+		return err
+	}
+	// Compute once, including when an ENOSPC retry needs a new temp file.
 	var hdr [headerLen]byte
 	copy(hdr[:], magic)
 	copy(hdr[len(magic):], id)
 	sums := computeChecksums(data)
 
-	target := d.dataPath(id)
-	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := d.stage(id, hdr[:], data, sums, func(tmp, target string) error {
+			sl.Lock()
+			defer sl.Unlock()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := d.renameFile(tmp, target); err != nil {
+				return err
+			}
+			d.mu.Lock()
+			if p.prior != nil {
+				d.lru.Remove(p.prior)
+				d.used -= p.prior.Value.(entry).size
+			}
+			d.entries[id] = d.lru.PushBack(entry{id, size})
+			d.used += size
+			d.reserved -= p.reserved
+			delete(d.publishing, id)
+			d.mu.Unlock()
+			committed = true
+			return nil
+		})
+		if err == nil {
+			return nil
+		}
 		d.markIfIOErr(err)
-		return err
-	}
-	tmp, err := os.CreateTemp(d.tmpDir, ".fill-")
-	if err != nil {
-		d.markIfIOErr(err)
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err = tmp.Write(hdr[:]); err == nil {
-		_, err = tmp.Write(data)
-	}
-	if err == nil {
-		_, err = tmp.Write(sums)
-	}
-	closeErr := tmp.Close()
-	if err != nil {
-		d.markIfIOErr(err)
-		return err
-	}
-	if closeErr != nil {
-		d.markIfIOErr(closeErr)
-		return closeErr
-	}
-
-	// Lock only the key's shard to atomically replace prior entry and publish.
-	sl := &d.shardLocks[shardIndex(id)]
-	sl.Lock()
-	d.mu.Lock()
-	prior := d.entries[id]
-	d.mu.Unlock()
-	if prior != nil {
-		if err = d.remove(id, prior); err != nil {
-			sl.Unlock()
-			d.markIfIOErr(err)
+		if attempt != 0 || !errors.Is(err, syscall.ENOSPC) {
+			return err
+		}
+		// The filesystem can run out of blocks before our logical byte limit.
+		// Never evict more than one pass over the current LRU for a single retry.
+		d.mu.Lock()
+		budget := d.lru.Len()
+		d.mu.Unlock()
+		var freed int64
+		for i := 0; i < budget && freed < size; i++ {
+			if ctx.Err() != nil {
+				return err
+			}
+			n, e := d.evictOne()
+			if e == cg.Busy {
+				break
+			}
+			if e != nil {
+				return e
+			}
+			freed += n
+		}
+		if freed == 0 {
 			return err
 		}
 	}
-	sl.Unlock()
+}
 
-	if err = d.makeSpace(size); err != nil {
+func (d *disk) stage(id string, hdr, data, sums []byte, commit func(string, string) error) error {
+	target := d.dataPath(id)
+	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 		return err
 	}
-	sl.Lock()
-	err = d.renameFile(tmp.Name(), target)
+	tmp, err := d.createTemp(d.tmpDir, ".fill-")
 	if err != nil {
-		sl.Unlock()
-		d.markIfIOErr(err)
 		return err
 	}
-	// Replace any concurrent publication's index entry only after Rename succeeds,
-	// so a failed Rename never leaves an orphaned file or leaks d.used.
-	d.mu.Lock()
-	if existing := d.entries[id]; existing != nil {
-		d.lru.Remove(existing)
-		d.used -= existing.Value.(entry).size
+	defer os.Remove(tmp.Name())
+	for _, part := range [][]byte{hdr, data, sums} {
+		var n int
+		n, err = tmp.Write(part)
+		if err != nil {
+			break
+		}
+		if n != len(part) {
+			err = io.ErrShortWrite
+			break
+		}
 	}
-	d.entries[id] = d.lru.PushBack(entry{id, size})
-	d.used += size
-	d.mu.Unlock()
-	sl.Unlock()
-	return nil
+	closeErr := tmp.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return commit(tmp.Name(), target)
 }
 
 func (d *disk) close() error {
@@ -595,8 +711,12 @@ func (m *multiDisk) readRange(b block, r cg.BlockRange) ([]byte, cg.Status) {
 }
 
 func (m *multiDisk) publish(b block, data []byte) error {
+	return m.publishContext(context.Background(), b, data)
+}
+
+func (m *multiDisk) publishContext(ctx context.Context, b block, data []byte) error {
 	id := b.id()
-	return m.pickByID(id).publishByID(id, b, data)
+	return m.pickByID(id).publishByID(ctx, id, b, data)
 }
 
 func (m *multiDisk) close() error {

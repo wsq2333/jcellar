@@ -29,8 +29,8 @@ import (
 )
 
 type Config struct {
-	Mode                                                                Mode     // fs_cache (default) or kv_cache
-	Eviction                                                            string   // "" uses mode default (sieve for fs_cache, lru for kv_cache)
+	Mode                                                                Mode   // fs_cache (default) or kv_cache
+	Eviction                                                            string // "" uses mode default (sieve for fs_cache, lru for kv_cache)
 	Directory                                                           string
 	Directories                                                         []string // optional multi-NVMe root list; overrides Directory when set
 	DRAMBytes, MaxDRAMEntryBytes                                        int64    // optional L1 DRAM cache limits (0 disables L1)
@@ -52,7 +52,7 @@ type policy interface {
 }
 type store interface {
 	read(block) ([]byte, cg.Status)
-	publish(block, []byte) error
+	publishContext(context.Context, block, []byte) error
 }
 type rangeStore interface {
 	readRange(block, cg.BlockRange) ([]byte, cg.Status)
@@ -117,8 +117,8 @@ func Open(c Config, p *auth.Policy) (*Node, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Node{cfg: c, mode: mode, transportPolicy: p, policy: p, l1: l1, disk: d, owned: d, ctx: ctx, cancel: cancel, jobs: make(map[block]*flight), workers: make(chan struct{}, c.BackgroundWorkers), requests: make(chan struct{}, c.MaxRequests), diskReads: make(chan struct{}, c.MaxRequests)}, nil
 }
-func (n *Node) Mode() Mode   { return n.mode }
-func (n *Node) Active() int  { n.mu.Lock(); defer n.mu.Unlock(); return len(n.jobs) }
+func (n *Node) Mode() Mode  { return n.mode }
+func (n *Node) Active() int { n.mu.Lock(); defer n.mu.Unlock(); return len(n.jobs) }
 func (n *Node) Stats() Stats {
 	n.mu.Lock()
 	st := n.stats
@@ -133,7 +133,7 @@ func (n *Node) Stats() Stats {
 	}
 	return st
 }
-func (n *Node) Drain()       { n.mu.Lock(); n.draining = true; n.mu.Unlock() }
+func (n *Node) Drain() { n.mu.Lock(); n.draining = true; n.mu.Unlock() }
 
 // WaitDrained runs after Drain closes admission under mu. All child work
 // and response flushes hold references until their own completion.
@@ -464,7 +464,7 @@ func (n *Node) fill(b block, j *flight, peer auth.Peer, r cg.Request) {
 	n.mu.Unlock()
 	var writeErr error
 	if write && st == cg.Data && !skipDisk {
-		writeErr = n.disk.publish(b, data)
+		writeErr = n.disk.publishContext(j.ctx, b, data)
 	}
 	n.mu.Lock()
 	if st != cg.Data {
