@@ -114,6 +114,46 @@ func (c *muxConn) isClosed() bool {
 	return c.closed
 }
 
+// Every terminal path uses the same lock as the destination copy. Once
+// done is closed neither the result nor the caller's buffer can change.
+func (c *muxConn) finishLocked(id uint64, st cg.Status) {
+	ps := c.pending[id]
+	if ps == nil {
+		return
+	}
+	delete(c.pending, id)
+	c.inFlight.Add(-1)
+	ps.status = st
+	close(ps.done)
+}
+
+func (c *muxConn) register(id uint64, ps *pendingStream) cg.Status {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return c.err
+	}
+	if len(c.pending) >= c.pool.cfg.MaxStreamsPerConn {
+		return cg.Busy
+	}
+	c.pending[id] = ps
+	c.inFlight.Add(1)
+	return cg.OK
+}
+
+func (c *muxConn) abort(id uint64, st cg.Status, reset bool) {
+	c.mu.Lock()
+	ps := c.pending[id]
+	if ps != nil {
+		ps.buf = nil
+	}
+	c.finishLocked(id, st)
+	c.mu.Unlock()
+	if ps != nil && reset {
+		c.writer.sendBestEffort(FrameHeader{Op: ps.op, Flags: FlagReset | FlagEndStream, StreamID: id}, nil)
+	}
+}
+
 func (c *muxConn) fail(st cg.Status) {
 	c.mu.Lock()
 	if c.closed {
@@ -122,15 +162,11 @@ func (c *muxConn) fail(st cg.Status) {
 	}
 	c.closed = true
 	c.err = st
-	waiters := c.pending
-	c.pending = make(map[uint64]*pendingStream)
-	c.mu.Unlock()
-
-	for _, ps := range waiters {
-		ps.status = st
-		ps.hasResp = true
-		close(ps.done)
+	for id, ps := range c.pending {
+		ps.buf = nil
+		c.finishLocked(id, st)
 	}
+	c.mu.Unlock()
 	// Evict immediately so a blocked writer.close() never keeps a dead conn pooled.
 	c.pool.evictConn(c)
 	c.writer.close()
@@ -150,7 +186,7 @@ func (c *muxConn) readLoop() {
 		}
 		hdr, st := DecodeHeader(&hdrBuf)
 		if st != cg.OK {
-			c.fail(cg.Unavailable)
+			c.fail(cg.Invalid)
 			return
 		}
 
@@ -163,70 +199,80 @@ func (c *muxConn) readLoop() {
 			}
 		}
 
-		if hdr.Flags&FlagPing != 0 {
+		if hdr.StreamID == 0 {
+			if hdr.Op != OpControl || hdr.Flags != FlagPing|FlagEndStream || hdr.Status != WireOK || hdr.BodyLen != 0 {
+				c.fail(cg.Invalid)
+				return
+			}
 			continue
 		}
-
 		c.mu.Lock()
 		ps := c.pending[hdr.StreamID]
 		if ps == nil {
 			c.mu.Unlock()
 			continue
 		}
-		if hdr.Flags&FlagReset != 0 {
-			delete(c.pending, hdr.StreamID)
-			c.inFlight.Add(-1)
-			ps.status = cg.Canceled
-			ps.hasResp = true
-			close(ps.done)
-			c.mu.Unlock()
-			continue
+		st, bad := ps.receive(hdr, payload)
+		if bad || hdr.Flags&FlagReset != 0 {
+			ps.buf = nil
 		}
-
-		if len(payload) > 0 {
-			if ps.dst != nil {
-				if ps.pos+len(payload) > len(ps.dst) {
-					delete(c.pending, hdr.StreamID)
-					c.inFlight.Add(-1)
-					ps.status = cg.Corrupt
-					ps.hasResp = true
-					close(ps.done)
-					c.mu.Unlock()
-					// Drop the connection on framing/length corruption (I11-a).
-					c.fail(cg.Unavailable)
-					return
-				}
-				copy(ps.dst[ps.pos:], payload)
-				ps.pos += len(payload)
-			} else {
-				if len(ps.buf)+len(payload) > MaxMessageBytes {
-					delete(c.pending, hdr.StreamID)
-					c.inFlight.Add(-1)
-					ps.status = cg.Corrupt
-					ps.hasResp = true
-					close(ps.done)
-					c.mu.Unlock()
-					c.fail(cg.Unavailable)
-					return
-				}
-				ps.buf = append(ps.buf, payload...)
-			}
-		}
-
-		if hdr.Flags&FlagEndStream != 0 {
-			delete(c.pending, hdr.StreamID)
-			c.inFlight.Add(-1)
-			decoded, ok := DecodeStatus(hdr.Status)
-			if !ok {
-				ps.status = cg.Unsupported
-			} else {
-				ps.status = decoded
-			}
-			ps.hasResp = true
-			close(ps.done)
+		if bad || hdr.Flags&(FlagReset|FlagEndStream) != 0 {
+			c.finishLocked(hdr.StreamID, st)
 		}
 		c.mu.Unlock()
+		if bad {
+			c.fail(cg.Unavailable)
+			return
+		}
 	}
+}
+
+// receive validates a complete frame before exposing its bytes. A malformed
+// denial is still terminal for this stream, even if we retire the connection.
+func (ps *pendingStream) receive(h FrameHeader, payload []byte) (cg.Status, bool) {
+	st, ok := DecodeStatus(h.Status)
+	end := h.Flags&FlagEndStream != 0
+	if st == cg.Denied {
+		return st, h.Op != ps.op || h.Flags != FlagEndStream || ps.hasResp || len(payload) != 0
+	}
+	if !ok || h.Op != ps.op || h.Flags&FlagPing != 0 {
+		return cg.Invalid, true
+	}
+	if h.Flags&FlagReset != 0 {
+		if !end || len(payload) != 0 || st != cg.OK {
+			return cg.Invalid, true
+		}
+		return cg.Canceled, false
+	}
+	if ps.hasResp && st != ps.status {
+		return cg.Invalid, true
+	}
+	if op, posix := ps.op.ToPOSIX(); posix {
+		if st == cg.Data {
+			if op == cg.SubmitLoad {
+				return cg.Invalid, true
+			}
+		} else if _, result := (cg.Request{Operation: op}).Result(cg.Reply{Status: st}); result != st {
+			return cg.Invalid, true
+		}
+	}
+	batch := ps.op == OpKVBatchExists || ps.op == OpKVBatchGet || ps.op == OpKVBatchPut
+	if st != cg.Data && !batch && (len(payload) != 0 || !end) {
+		return cg.Invalid, true
+	}
+	n := ps.pos + len(payload)
+	if n > MaxMessageBytes || (ps.dst != nil && n > len(ps.dst)) ||
+		(st == cg.Data && ps.expected >= 0 && (n > ps.expected || end && n != ps.expected)) {
+		return cg.Corrupt, true
+	}
+	if ps.dst != nil {
+		copy(ps.dst[ps.pos:], payload)
+	} else {
+		ps.buf = append(ps.buf, payload...)
+	}
+	ps.pos = n
+	ps.status, ps.hasResp = st, true
+	return st, false
 }
 
 func classifyReadErr(err error) cg.Status {
@@ -340,8 +386,9 @@ func (p *MuxPool) acquire(ctx context.Context, key connKey) (*muxConn, cg.Status
 			}
 			// Re-verify peer revocation/expiry before reusing an idle session (I5).
 			if p.policy.CheckNode(c.peer, key.nodeID) != nil {
-				go c.fail(cg.Denied)
-				continue
+				p.mu.Unlock()
+				c.fail(cg.Denied)
+				return nil, cg.Denied
 			}
 			if best == nil || c.inFlight.Load() < best.inFlight.Load() {
 				best = c
@@ -424,6 +471,10 @@ func (p *MuxPool) acquire(ctx context.Context, key connKey) (*muxConn, cg.Status
 				mc.fail(cg.Canceled)
 				return nil, cg.Canceled
 			}
+			if mc.isClosed() {
+				p.mu.Unlock()
+				return nil, mc.err
+			}
 			p.conns[key] = append(p.conns[key], mc)
 			p.mu.Unlock()
 			return mc, cg.OK
@@ -493,7 +544,7 @@ func (p *MuxPool) doCall(ctx context.Context, key connKey, op Op, deadline time.
 	}
 	// Re-check node authorization right before allocating a stream slot (I5).
 	if p.policy.CheckNode(mc.peer, key.nodeID) != nil {
-		go mc.fail(cg.Denied)
+		mc.fail(cg.Denied)
 		return cg.Denied, nil
 	}
 
@@ -505,33 +556,8 @@ func (p *MuxPool) doCall(ctx context.Context, key connKey, op Op, deadline time.
 		done:     make(chan struct{}),
 	}
 
-	mc.mu.Lock()
-	if mc.closed {
-		mc.mu.Unlock()
-		return cg.Unavailable, nil
-	}
-	if len(mc.pending) >= p.cfg.MaxStreamsPerConn {
-		mc.mu.Unlock()
-		return cg.Busy, nil
-	}
-	mc.pending[streamID] = ps
-	mc.inFlight.Add(1)
-	mc.mu.Unlock()
-
-	cleanup := func(sendReset bool) {
-		mc.mu.Lock()
-		if _, ok := mc.pending[streamID]; ok {
-			delete(mc.pending, streamID)
-			mc.inFlight.Add(-1)
-		}
-		mc.mu.Unlock()
-		if sendReset {
-			mc.writer.sendBestEffort(FrameHeader{
-				Op:       op,
-				Flags:    FlagReset | FlagEndStream,
-				StreamID: streamID,
-			}, nil)
-		}
+	if st := mc.register(streamID, ps); st != cg.OK {
+		return st, nil
 	}
 
 	hdr := FrameHeader{
@@ -541,30 +567,33 @@ func (p *MuxPool) doCall(ctx context.Context, key connKey, op Op, deadline time.
 		DeadlineUnixMs: deadline.UnixMilli(),
 	}
 	if err := mc.writer.sendChunked(ctx, hdr, body); err != nil {
-		cleanup(true)
-		if errors.Is(err, context.DeadlineExceeded) {
-			return cg.Deadline, nil
+		st := cg.Unavailable
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			st = cg.Deadline
+		case errors.Is(err, context.Canceled):
+			st = cg.Canceled
+		case errors.Is(err, cg.Denied):
+			st = cg.Denied
+		case errors.Is(err, cg.Busy):
+			st = cg.Busy
 		}
-		if errors.Is(err, context.Canceled) {
-			return cg.Canceled, nil
+		mc.abort(streamID, st, true)
+	} else {
+		select {
+		case <-ps.done:
+		case <-ctx.Done():
+			st := cg.Canceled
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				st = cg.Deadline
+			}
+			mc.abort(streamID, st, true)
 		}
-		return cg.Unavailable, nil
+	}
+	<-ps.done
+	if ps.status == cg.Data && ps.dst != nil {
+		return cg.Data, ps.dst[:ps.pos]
 	}
 
-	select {
-	case <-ps.done:
-		if ps.status == cg.Data && ps.dst != nil {
-			if ps.pos != ps.expected {
-				return cg.Corrupt, nil
-			}
-			return cg.Data, ps.dst[:ps.pos]
-		}
-		return ps.status, ps.buf
-	case <-ctx.Done():
-		cleanup(true)
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return cg.Deadline, nil
-		}
-		return cg.Canceled, nil
-	}
+	return ps.status, ps.buf
 }
