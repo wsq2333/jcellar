@@ -44,6 +44,8 @@ func TestResponseValidation(t *testing.T) {
 		{"op", []part{{OpReadThrough, WireData, "abcd"}}, cg.Invalid},
 		{"mixed", []part{{OpReadCached, WireMiss, ""}, {OpReadCached, WireData, "abcd"}}, cg.Invalid},
 		{"denied", []part{{OpReadCached, WireDenied, ""}, {OpReadCached, WireData, "abcd"}}, cg.Denied},
+		{"denied-op", []part{{OpReadThrough, WireDenied, ""}}, cg.Denied},
+		{"denied-after-data", []part{data, {OpReadCached, WireDenied, ""}}, cg.Denied},
 		{"short", []part{data}, cg.Corrupt},
 		{"overflow", []part{data, {OpReadCached, WireData, "cde"}}, cg.Corrupt},
 		{"unexpected", []part{{OpReadCached, WireMiss, "data"}}, cg.Invalid},
@@ -135,24 +137,28 @@ func TestDeniedWinsBeforeRegistrationAndDuringSend(t *testing.T) {
 	}
 	<-c.done
 	for _, st := range []cg.Status{before, ps.status} {
-		snap := cg.TopologySnapshot{Major: 1, GroupID: "g", Revision: 1, RingSpec: cg.RingSpecV1, Members: []cg.RoutingMember{
-			{NodeID: "a", Address: "a:80", Generation: 1, Weight: 1},
-			{NodeID: "b", Address: "b:80", Generation: 1, Weight: 1},
-		}}
-		view, ok := (cg.SnapshotView{}).Update(snap, "g", cg.RingSpecV1)
-		if ok != cg.OK {
-			t.Fatal(ok)
-		}
-		ring, status := cg.BuildRing(view)
-		if status != cg.OK {
-			t.Fatal(status)
-		}
-		path := &deniedPath{ring: ring, status: st}
-		reader := client.Reader{Group: "g", Layout: cg.VolumeLayout{UUID: [16]byte{1}, BlockSize: 4, MaxSliceSize: 64}, Topology: path, RPC: path, Direct: path, Loads: path, Timeout: time.Second, Attempt: 100 * time.Millisecond}
-		n, err := reader.ReadMapping(t.Context(), cg.SliceMapping{ID: 1, Size: 3, Length: 2, Offset: 1}, 0, make([]byte, 2))
-		if !errors.Is(err, cg.Denied) || n != 0 || path.calls != 1 || path.fallback != 0 {
-			t.Fatal(n, err, path)
-		}
+		assertDeniedPath(t, st)
+	}
+}
+func assertDeniedPath(t *testing.T, st cg.Status) {
+	t.Helper()
+	snap := cg.TopologySnapshot{Major: 1, GroupID: "g", Revision: 1, RingSpec: cg.RingSpecV1, Members: []cg.RoutingMember{
+		{NodeID: "a", Address: "a:80", Generation: 1, Weight: 1},
+		{NodeID: "b", Address: "b:80", Generation: 1, Weight: 1},
+	}}
+	view, ok := (cg.SnapshotView{}).Update(snap, "g", cg.RingSpecV1)
+	if ok != cg.OK {
+		t.Fatal(ok)
+	}
+	ring, status := cg.BuildRing(view)
+	if status != cg.OK {
+		t.Fatal(status)
+	}
+	path := &deniedPath{ring: ring, status: st}
+	reader := client.Reader{Group: "g", Layout: cg.VolumeLayout{UUID: [16]byte{1}, BlockSize: 4, MaxSliceSize: 64}, Topology: path, RPC: path, Direct: path, Loads: path, Timeout: time.Second, Attempt: 100 * time.Millisecond}
+	n, err := reader.ReadMapping(t.Context(), cg.SliceMapping{ID: 1, Size: 3, Length: 2, Offset: 1}, 0, make([]byte, 2))
+	if !errors.Is(err, cg.Denied) || n != 0 || path.calls != 1 || path.fallback != 0 {
+		t.Fatal(n, err, path)
 	}
 }
 
@@ -173,4 +179,72 @@ func (d *deniedPath) ReadDirect(context.Context, cg.Request) ([]byte, error) {
 func (d *deniedPath) Call(context.Context, cg.RoutingMember, cg.Request) cg.Reply {
 	d.calls++
 	return cg.Reply{Status: d.status}
+}
+
+func TestDeniedHeaderWithoutBody(t *testing.T) {
+	for _, into := range []bool{false, true} {
+		for _, truncated := range []bool{false, true} {
+			a, b := net.Pipe()
+			c := newMuxConn(&MuxPool{cfg: MuxPoolConfig{}.withDefaults()}, connKey{}, a, auth.Peer{})
+			ps := &pendingStream{op: OpReadCached, done: make(chan struct{})}
+			if into {
+				ps.dst = []byte("xxxx")
+			}
+			other := &pendingStream{done: make(chan struct{})}
+			if c.register(1, ps) != cg.OK || c.register(3, other) != cg.OK {
+				t.Fatal("registration")
+			}
+			var buf [HeaderSize]byte
+			h := FrameHeader{StreamID: 1, Op: ps.op, Flags: FlagEndStream, Status: WireDenied, BodyLen: 4}
+			h.Encode(&buf)
+			if _, err := b.Write(buf[:]); err != nil {
+				t.Fatal(err)
+			}
+			if truncated {
+				_, _ = b.Write([]byte("x"))
+				_ = b.Close()
+			}
+			select {
+			case <-c.done:
+			case <-time.After(time.Second):
+				b.Close()
+				t.Fatal("waiting for denied body")
+			}
+			b.Close()
+			if ps.status != cg.Denied || ps.pos != 0 || ps.buf != nil || into && string(ps.dst) != "xxxx" || other.status != cg.Unavailable || c.inFlight.Load() != 0 {
+				t.Fatal(ps, other)
+			}
+			assertDeniedPath(t, ps.status)
+		}
+	}
+}
+
+func TestDeniedHeaderOnlyTerminatesItsStream(t *testing.T) {
+	a, b := net.Pipe()
+	defer b.Close()
+	c := newMuxConn(&MuxPool{cfg: MuxPoolConfig{}.withDefaults()}, connKey{}, a, auth.Peer{})
+	defer func() { c.fail(cg.Canceled); <-c.done }()
+	_ = b.SetDeadline(time.Now().Add(time.Second))
+	var buf [HeaderSize]byte
+	for i, st := range []uint16{WireDenied, WireMiss} {
+		id := uint64(i*2 + 1)
+		ps := &pendingStream{op: OpReadCached, done: make(chan struct{})}
+		if status := c.register(id, ps); status != cg.OK {
+			t.Fatal(status)
+		}
+		h := FrameHeader{Op: ps.op, Status: st, StreamID: id, Flags: FlagEndStream}
+		h.Encode(&buf)
+		if _, err := b.Write(buf[:]); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-ps.done:
+		case <-time.After(time.Second):
+			t.Fatal("stuck stream")
+		}
+		expected, _ := DecodeStatus(st)
+		if ps.status != expected || c.isClosed() {
+			t.Fatal(ps.status)
+		}
+	}
 }

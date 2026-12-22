@@ -436,16 +436,16 @@ func TestProbeInspectMany(t *testing.T) {
 	defer mountPolicy.Revoke()
 
 	n, err := node.Open(node.Config{
-		Directory:       t.TempDir(),
-		DiskBytes:       16 << 20,
-		WorkBytes:       8 << 20,
-		BackgroundBytes: 4 << 20,
-		MaxJobs:         4,
-		BackgroundJobs:  2,
+		Directory:         t.TempDir(),
+		DiskBytes:         16 << 20,
+		WorkBytes:         8 << 20,
+		BackgroundBytes:   4 << 20,
+		MaxJobs:           4,
+		BackgroundJobs:    2,
 		BackgroundWorkers: 1,
-		MaxWaiters:      16,
-		MaxRequests:     32,
-		WorkTimeout:     5 * time.Second,
+		MaxWaiters:        16,
+		MaxRequests:       32,
+		WorkTimeout:       5 * time.Second,
 	}, nodePolicy)
 	if err != nil {
 		t.Fatal(err)
@@ -506,4 +506,88 @@ func TestProbeInspectMany(t *testing.T) {
 			t.Fatalf("canceled result[%d]=%+v, want Canceled", i, res)
 		}
 	}
+}
+
+type fencedRefresh struct {
+	*fakeControlStore
+	calls   atomic.Int32
+	entered chan struct{}
+	exit    chan struct{}
+}
+
+func (f *fencedRefresh) Snapshot(ctx context.Context) (cg.TopologySnapshot, error) {
+	if f.calls.Add(1) == 1 {
+		return cg.TopologySnapshot{Revision: 1}, nil
+	}
+	if f.calls.Load() == 2 {
+		close(f.entered)
+	}
+	<-ctx.Done()
+	return cg.TopologySnapshot{}, ctx.Err()
+}
+func (f *fencedRefresh) Run(ctx context.Context, _ time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-f.exit:
+		return mds.ErrFenced
+	}
+}
+func TestWatchLeaderFencedDuringRefresh(t *testing.T) {
+	f := &fencedRefresh{entered: make(chan struct{}), exit: make(chan struct{})}
+	w := newWatchLeader(f)
+	done := make(chan error, 1)
+	go func() { done <- w.Run(t.Context(), 50*time.Millisecond) }()
+	select {
+	case <-f.entered:
+	case <-time.After(time.Second):
+		t.Fatal("no refresh")
+	}
+	_, ch, _ := w.waitState()
+	close(f.exit)
+	select {
+	case err := <-done:
+		if err != mds.ErrFenced {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run blocked on parent")
+	}
+	select {
+	case <-ch:
+	default:
+		t.Fatal("watcher blocked")
+	}
+	w.hub.publish(cg.TopologySnapshot{Revision: 2})
+	if _, _, err := w.waitState(); err != cg.Unavailable {
+		t.Fatal(err)
+	}
+}
+
+func TestFencedSingleMDSClosesListener(t *testing.T) {
+	cfg := Config{Listen: freeAddress(t)}
+	f := &fencedRefresh{entered: make(chan struct{}), exit: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() { result <- cfg.serveLeader(t.Context(), credentials{}, f, 20*time.Millisecond) }()
+	select {
+	case <-f.entered:
+	case err := <-result:
+		t.Fatal(err)
+	case <-time.After(time.Second):
+		t.Fatal("no refresh")
+	}
+	close(f.exit)
+	select {
+	case err := <-result:
+		if err != mds.ErrFenced {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("listener held by failed leader")
+	}
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
 }

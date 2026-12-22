@@ -37,6 +37,7 @@ type watchHub struct {
 	mu      sync.Mutex
 	snap    cg.TopologySnapshot
 	hasSnap bool
+	stopped bool
 	err     error
 	ch      chan struct{}
 }
@@ -62,6 +63,9 @@ func (h *watchHub) publish(snap cg.TopologySnapshot) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.ensureLocked()
+	if h.stopped {
+		return
+	}
 	hadErr := h.err != nil
 	h.err = nil
 	if !h.hasSnap || snap.Revision > h.snap.Revision || (snap.Revision == h.snap.Revision && snap.RingSpec != h.snap.RingSpec) || hadErr {
@@ -78,12 +82,24 @@ func (h *watchHub) setError(err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.ensureLocked()
-	if h.err == err {
+	if h.stopped || h.err == err {
 		return
 	}
 	h.err = err
 	close(h.ch)
 	h.ch = make(chan struct{})
+}
+
+func (h *watchHub) shutdown() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stopped {
+		return
+	}
+	h.stopped = true
+	h.err = cg.Unavailable
+	h.ensureLocked()
+	close(h.ch)
 }
 
 func (h *watchHub) latest() (cg.TopologySnapshot, bool) {
@@ -133,6 +149,7 @@ func (w *watchLeader) Run(ctx context.Context, interval time.Duration) error {
 	}
 	cancel()
 
+	refreshCtx, cancelRefresh := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -142,10 +159,10 @@ func (w *watchLeader) Run(ctx context.Context, interval time.Duration) error {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-refreshCtx.Done():
 				return
 			case <-ticker.C:
-				checkCtx, stop := context.WithTimeout(ctx, interval)
+				checkCtx, stop := context.WithTimeout(refreshCtx, interval)
 				snap, err := w.activeLeader.Snapshot(checkCtx)
 				stop()
 				if err == nil {
@@ -155,6 +172,8 @@ func (w *watchLeader) Run(ctx context.Context, interval time.Duration) error {
 		}
 	}()
 	err := w.activeLeader.Run(ctx, interval)
+	cancelRefresh()
+	w.hub.shutdown()
 	<-done
 	return err
 }

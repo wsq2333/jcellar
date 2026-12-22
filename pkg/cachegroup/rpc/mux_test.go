@@ -574,3 +574,72 @@ func TestMuxCancelDuringChunkedWriteAndOverwrite(t *testing.T) {
 		t.Fatalf("pool unhealthy after canceled chunked writes: %s", rep.Status)
 	}
 }
+
+func TestMuxDeniedBeforeBody(t *testing.T) {
+	server, client := newTestPolicies(t)
+	for _, into := range []bool{false, true} {
+		for _, truncated := range []bool{false, true} {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			pool, err := rpc.NewMuxPool(client, rpc.MuxPoolConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Close()
+			m := cg.RoutingMember{NodeID: "node-A", Address: ln.Addr().String(), Generation: 1}
+			dst := []byte("xxxx")
+			ch := make(chan cg.Reply, 1)
+			go func() {
+				req := makeReq(1, 4, 0, 4)
+				if into {
+					ch <- pool.CallInto(t.Context(), m, req, dst)
+				} else {
+					ch <- pool.Call(t.Context(), m, req)
+				}
+			}()
+			_ = ln.(*net.TCPListener).SetDeadline(time.Now().Add(3 * time.Second))
+			raw, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			_ = raw.SetDeadline(time.Now().Add(3 * time.Second))
+			conn, _, err := server.Accept(t.Context(), raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var buf [rpc.HeaderSize]byte
+			if _, err = io.ReadFull(conn, buf[:]); err != nil {
+				t.Fatal(err)
+			}
+			h, st := rpc.DecodeHeader(&buf)
+			if st != cg.OK {
+				t.Fatal(st)
+			}
+			if _, err = io.CopyN(io.Discard, conn, int64(h.BodyLen)); err != nil {
+				t.Fatal(err)
+			}
+			h.Status = rpc.WireDenied
+			h.BodyLen = 4
+			h.Encode(&buf)
+			if _, err = conn.Write(buf[:]); err != nil {
+				t.Fatal(err)
+			}
+			if truncated {
+				_, _ = conn.Write([]byte("x"))
+				_ = conn.Close()
+			}
+			select {
+			case reply := <-ch:
+				if reply.Status != cg.Denied || len(reply.Bytes) != 0 || string(dst) != "xxxx" || pool.PendingCount() != 0 {
+					t.Fatal(reply, dst)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("denial waited for payload")
+			}
+		}
+	}
+}

@@ -157,6 +157,10 @@ func (c *muxConn) abort(id uint64, st cg.Status, reset bool) {
 
 func (c *muxConn) fail(st cg.Status) {
 	c.mu.Lock()
+	c.failAndUnlock(st)
+}
+
+func (c *muxConn) failAndUnlock(st cg.Status) {
 	if c.closed {
 		c.mu.Unlock()
 		return
@@ -191,6 +195,23 @@ func (c *muxConn) readLoop() {
 			return
 		}
 
+		// A validated denial is authoritative even if its declared body
+		// never arrives. Retire malformed streams before admitting new calls.
+		if hdr.StreamID != 0 && hdr.Status == WireDenied {
+			c.mu.Lock()
+			if ps := c.pending[hdr.StreamID]; ps != nil {
+				_, bad := ps.receive(hdr, nil)
+				ps.buf = nil
+				c.finishLocked(hdr.StreamID, cg.Denied)
+				if bad || hdr.BodyLen != 0 {
+					c.failAndUnlock(cg.Unavailable)
+					return
+				}
+				c.mu.Unlock()
+				continue
+			}
+			c.mu.Unlock()
+		}
 		var payload []byte
 		if hdr.BodyLen > 0 {
 			payload = scratch[:hdr.BodyLen]
