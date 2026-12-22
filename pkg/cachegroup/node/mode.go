@@ -58,25 +58,35 @@ func normalizeMode(m Mode) (Mode, error) {
 	return m, nil
 }
 
-// verifyOrCreateModeFile guards against accidentally mounting a disk populated
-// by the opposite mode (I7 fail-closed). Legacy non-empty directories without
-// node.mode are treated as fs_cache.
-func verifyOrCreateModeFile(dir string, want Mode, hasExistingData bool) error {
-	path := filepath.Join(dir, modeFileName)
-	raw, err := os.ReadFile(path)
+// Check all accessible roots before cleaning any of them. A markerless
+// legacy root is FS-only even if none of its data files are canonical.
+func checkModeFile(dir string, want Mode) (bool, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, modeFileName))
 	if err == nil {
-		got := Mode(strings.TrimSpace(string(raw)))
-		if got != want {
-			return cg.Invalid
+		if Mode(strings.TrimSpace(string(raw))) != want {
+			return false, cg.Invalid
 		}
-		return nil
+		return false, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
-		return err
+		return false, err
 	}
-	if hasExistingData && want != ModeFSCache {
-		return cg.Invalid
+	if want != ModeFSCache {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return false, err
+		}
+		for _, e := range entries {
+			if e.Name() != "node.lock" && e.Name() != ".tmp" {
+				return false, cg.Invalid
+			}
+		}
 	}
+	return true, nil
+}
+
+func createModeFile(dir string, want Mode) error {
+	path := filepath.Join(dir, modeFileName)
 	tmp, err := os.CreateTemp(dir, ".mode-*")
 	if err != nil {
 		return err

@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"sync"
-	"syscall"
 	"time"
 
 	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
@@ -82,7 +81,6 @@ type Node struct {
 	count            int
 	used             int64
 	draining, closed bool
-	retryDisk        time.Time
 	workers          chan struct{}
 	requests         chan struct{}
 	diskReads        chan struct{}
@@ -341,7 +339,7 @@ func (n *Node) Handle(ctx context.Context, peer auth.Peer, r cg.Request) cg.Repl
 			if n.owned != nil {
 				diskLimit = n.owned.perDiskLimit()
 			}
-			if blockDiskSize(b.key.BlockLength) > diskLimit || time.Now().Before(n.retryDisk) {
+			if blockDiskSize(b.key.BlockLength) > diskLimit || (n.owned != nil && !n.owned.pick(b).canPublish()) {
 				n.mu.Unlock()
 				return answer(cg.Busy)
 			}
@@ -428,6 +426,9 @@ func (n *Node) fill(b block, j *flight, peer auth.Peer, r cg.Request) {
 		st = failure(err)
 	} else if err := n.policy.Authorize(peer, r); err != nil {
 		st = failure(err)
+	} else if bg && n.owned != nil && !n.owned.pick(b).canPublish() {
+		// A previous worker may have filled this disk while we waited.
+		st = cg.Busy
 	} else {
 		data, st = n.disk.read(b)
 		if st != cg.Data {
@@ -457,13 +458,12 @@ func (n *Node) fill(b block, j *flight, peer auth.Peer, r cg.Request) {
 	}
 	m.Gets += meter.Gets
 	m.Bytes += meter.Bytes
-	skipDisk := time.Now().Before(n.retryDisk)
 	j.data = data
 	j.status = st
 	close(j.ready)
 	n.mu.Unlock()
 	var writeErr error
-	if write && st == cg.Data && !skipDisk {
+	if write && st == cg.Data {
 		writeErr = n.disk.publishContext(j.ctx, b, data)
 	}
 	n.mu.Lock()
@@ -471,7 +471,7 @@ func (n *Node) fill(b block, j *flight, peer auth.Peer, r cg.Request) {
 		n.stats.LoadFailed++
 	}
 	if write && st == cg.Data {
-		if writeErr != nil || skipDisk {
+		if writeErr != nil {
 			n.stats.PublishFailed++
 		} else {
 			n.stats.Published++
@@ -479,9 +479,6 @@ func (n *Node) fill(b block, j *flight, peer auth.Peer, r cg.Request) {
 				// Promote to L1 only after atomic L2 publish succeeded (I4).
 				n.l1.Put(b.id(), data)
 			}
-		}
-		if errors.Is(writeErr, syscall.ENOSPC) {
-			n.retryDisk = time.Now().Add(time.Second)
 		}
 	}
 	delete(n.jobs, b)

@@ -30,9 +30,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/gofrs/flock"
 	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
@@ -130,6 +132,10 @@ type disk struct {
 	root           string
 	tmpDir         string
 	mode           Mode
+	missingMode    bool
+	skipped        int
+	retryAfter     time.Time
+	probing        bool
 	lock           *flock.Flock
 	limit          int64
 	unhealthy      atomic.Bool
@@ -149,17 +155,20 @@ func openDisk(root string, limit int64) (*disk, error) {
 }
 
 func openDiskWithMode(root string, limit int64, mode Mode) (*disk, error) {
-	mode, err := normalizeMode(mode)
+	m, err := openDisksWithMode([]string{root}, limit, mode)
 	if err != nil {
 		return nil, err
 	}
+	return m.disks[0], nil
+}
+func prepareDisk(root string, limit int64, mode Mode) (*disk, error) {
 	if root == "" || limit <= 0 {
 		return nil, cg.Invalid
 	}
 	// Scope cleanup and locking to our own subdirectory on the supplied disk.
 	root = filepath.Join(root, "jcellar-v2")
 	tmpDir := filepath.Join(root, ".tmp")
-	if err := os.MkdirAll(tmpDir, 0700); err != nil {
+	if err := os.MkdirAll(root, 0700); err != nil {
 		return nil, err
 	}
 	lock := flock.New(filepath.Join(root, "node.lock"))
@@ -182,7 +191,7 @@ func openDiskWithMode(root string, limit int64, mode Mode) (*disk, error) {
 		publishing: make(map[string]*publication),
 		createTemp: func(dir, pattern string) (stagingFile, error) { return os.CreateTemp(dir, pattern) },
 	}
-	if err = d.recover(); err != nil {
+	if d.missingMode, err = checkModeFile(root, mode); err != nil {
 		_ = lock.Unlock()
 		return nil, err
 	}
@@ -194,6 +203,14 @@ func (d *disk) dataPath(id string) string {
 }
 
 func (d *disk) recover() error {
+	if d.missingMode {
+		if err := createModeFile(d.root, d.mode); err != nil {
+			return err
+		}
+	}
+	if err := os.MkdirAll(d.tmpDir, 0700); err != nil {
+		return err
+	}
 	// Sweep aborted temp files from previous runs.
 	if tmpEntries, err := os.ReadDir(d.tmpDir); err == nil {
 		for _, f := range tmpEntries {
@@ -206,6 +223,7 @@ func (d *disk) recover() error {
 	}
 
 	var saved []os.FileInfo
+	modePath, lockPath := filepath.Join(d.root, modeFileName), filepath.Join(d.root, "node.lock")
 	err := filepath.WalkDir(d.root, func(path string, de os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -217,10 +235,15 @@ func (d *disk) recover() error {
 			return nil
 		}
 		name := de.Name()
-		if !de.Type().IsRegular() || len(name) != idHexLen {
+		if path == modePath || path == lockPath {
+			return nil
+		}
+		if !de.Type().IsRegular() || len(name) != idHexLen || path != d.dataPath(name) || strings.ToLower(name) != name {
+			d.skipped++
 			return nil
 		}
 		if _, err = hex.DecodeString(name); err != nil {
+			d.skipped++
 			return nil
 		}
 		info, err := de.Info()
@@ -233,9 +256,7 @@ func (d *disk) recover() error {
 	if err != nil {
 		return err
 	}
-	if err = verifyOrCreateModeFile(d.root, d.mode, len(saved) > 0); err != nil {
-		return err
-	}
+
 	sort.Slice(saved, func(i, j int) bool { return saved[i].ModTime().Before(saved[j].ModTime()) })
 	for _, f := range saved {
 		d.insert(f.Name(), f.Size())
@@ -494,7 +515,13 @@ func (d *disk) publish(b block, data []byte) error {
 	return d.publishByID(context.Background(), b.id(), b, data)
 }
 
-func (d *disk) publishByID(ctx context.Context, id string, b block, data []byte) error {
+func (d *disk) canPublish() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return !d.unhealthy.Load() && !d.probing && !time.Now().Before(d.retryAfter)
+}
+
+func (d *disk) publishByID(ctx context.Context, id string, b block, data []byte) (result error) {
 	if d.unhealthy.Load() {
 		return cg.Unavailable
 	}
@@ -509,11 +536,14 @@ func (d *disk) publishByID(ctx context.Context, id string, b block, data []byte)
 	sl := &d.shardLocks[shardIndex(id)]
 	sl.Lock()
 	d.mu.Lock()
-	if d.publishing[id] != nil {
+	if d.publishing[id] != nil || d.probing || time.Now().Before(d.retryAfter) {
 		d.mu.Unlock()
 		sl.Unlock()
 		return cg.Busy
 	}
+	retryAfter := d.retryAfter
+	probe := !retryAfter.IsZero()
+	d.probing = probe
 	p := &publication{prior: d.entries[id]}
 	d.publishing[id] = p
 	d.mu.Unlock()
@@ -526,6 +556,12 @@ func (d *disk) publishByID(ctx context.Context, id string, b block, data []byte)
 		sl.Lock()
 		defer sl.Unlock()
 		d.mu.Lock()
+		if probe {
+			d.probing = false
+		}
+		if errors.Is(result, syscall.ENOSPC) {
+			d.retryAfter = time.Now().Add(time.Second)
+		}
 		d.reserved -= p.reserved
 		delete(d.publishing, id)
 		d.mu.Unlock()
@@ -566,6 +602,13 @@ func (d *disk) publishByID(ctx context.Context, id string, b block, data []byte)
 			}
 			d.entries[id] = d.lru.PushBack(entry{id, size})
 			d.used += size
+			if probe {
+				d.probing = false
+				// A concurrent older publication may have started a new cooldown.
+				if d.retryAfter == retryAfter {
+					d.retryAfter = time.Time{}
+				}
+			}
 			d.reserved -= p.reserved
 			delete(d.publishing, id)
 			d.mu.Unlock()
@@ -636,6 +679,9 @@ func (d *disk) stage(id string, hdr, data, sums []byte, commit func(string, stri
 }
 
 func (d *disk) close() error {
+	if d == nil || d.lock == nil {
+		return nil
+	}
 	return d.lock.Unlock()
 }
 
@@ -651,6 +697,9 @@ func openDisks(roots []string, totalLimit int64) (*multiDisk, error) {
 }
 
 func openDisksWithMode(roots []string, totalLimit int64, mode Mode) (*multiDisk, error) {
+	return openDisksUsing(roots, totalLimit, mode, prepareDisk)
+}
+func openDisksUsing(roots []string, totalLimit int64, mode Mode, prepare func(string, int64, Mode) (*disk, error)) (*multiDisk, error) {
 	mode, err := normalizeMode(mode)
 	if err != nil {
 		return nil, err
@@ -662,18 +711,51 @@ func openDisksWithMode(roots []string, totalLimit int64, mode Mode) (*multiDisk,
 	if perDisk <= 0 {
 		return nil, cg.Invalid
 	}
-	disks := make([]*disk, 0, len(roots))
-	for _, r := range roots {
-		d, err := openDiskWithMode(r, perDisk, mode)
+	m := &multiDisk{perDisk: perDisk, disks: make([]*disk, len(roots))}
+	// Keep the original stripe positions and capacity denominator.
+	var lastErr error
+	isolate := func(i int, err error) bool {
+		if !errors.Is(err, syscall.EIO) && !errors.Is(err, syscall.EROFS) && !errors.Is(err, syscall.ENOSPC) {
+			return false
+		}
+		lastErr = err
+		if m.disks[i] != nil {
+			_ = m.disks[i].close()
+		}
+		d := &disk{limit: perDisk}
+		d.unhealthy.Store(true)
+		m.disks[i] = d
+		return true
+	}
+	for i, r := range roots {
+		d, err := prepare(r, perDisk, mode)
 		if err != nil {
-			for _, opened := range disks {
-				_ = opened.close()
+			if isolate(i, err) {
+				continue
 			}
+			_ = m.close()
 			return nil, err
 		}
-		disks = append(disks, d)
+		m.disks[i] = d
 	}
-	return &multiDisk{disks: disks, perDisk: perDisk}, nil
+	healthy := 0
+	for i, d := range m.disks {
+		if d.unhealthy.Load() {
+			continue
+		}
+		if err := d.recover(); err != nil {
+			if isolate(i, err) {
+				continue
+			}
+			_ = m.close()
+			return nil, err
+		}
+		healthy++
+	}
+	if healthy == 0 {
+		return nil, lastErr
+	}
+	return m, nil
 }
 
 func (m *multiDisk) perDiskLimit() int64 {
