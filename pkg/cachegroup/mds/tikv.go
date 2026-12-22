@@ -156,12 +156,39 @@ func (s *TiKVStore) Initialize(ctx context.Context) (*TiKVLeader, error) {
 	}
 	return s.leader(rec.Term), nil
 }
-func (s *TiKVStore) Recover(ctx context.Context) (*TiKVLeader, error) {
-	for {
-		old, err := openGroup(ctx, txnkvShardedAdapter{s.client}, s.cfg, s.instance, nil, false)
-		if err != nil {
-			return nil, err
+
+// PrepareElection validates the group before HA opens any listeners. The
+// returned attempt uses its own context and never trusts a stale local term.
+func (s *TiKVStore) PrepareElection(ctx context.Context, bootstrap bool) (func(context.Context) (*TiKVLeader, error), error) {
+	old, err := openGroup(ctx, txnkvShardedAdapter{s.client}, s.cfg, s.instance, nil, bootstrap)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) (*TiKVLeader, error) {
+		if !old.Frozen && old.InstanceID == s.instance {
+			current, err := s.View(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if current.Leader.Frozen || current.Leader.InstanceID != s.instance || current.Leader.Term != old.Term {
+				return nil, ErrFenced
+			}
 		}
+		return s.recoverFrom(ctx, old)
+	}, nil
+}
+
+func (s *TiKVStore) Recover(ctx context.Context) (*TiKVLeader, error) {
+	old, err := openGroup(ctx, txnkvShardedAdapter{s.client}, s.cfg, s.instance, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	return s.recoverFrom(ctx, old)
+}
+
+func (s *TiKVStore) recoverFrom(ctx context.Context, old LeaderRecord) (*TiKVLeader, error) {
+	var err error
+	for {
 		if old.InstanceID == s.instance {
 			return s.leader(old.Term), nil
 		}
@@ -181,6 +208,10 @@ func (s *TiKVStore) Recover(ctx context.Context) (*TiKVLeader, error) {
 			return nil
 		})
 		if errors.Is(err, errRetry) {
+			old, err = openGroup(ctx, txnkvShardedAdapter{s.client}, s.cfg, s.instance, nil, false)
+			if err != nil {
+				return nil, err
+			}
 			continue
 		}
 		if err != nil {

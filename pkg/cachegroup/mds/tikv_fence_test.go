@@ -356,3 +356,43 @@ func testLostBusinessAck(t *testing.T, kv ShardedKV) {
 		t.Fatal(v, e)
 	}
 }
+
+func TestTiKVPreparedElectionRechecksLeader(t *testing.T) {
+	testPreparedElection(t, newMemShardedKV())
+}
+
+func testPreparedElection(t *testing.T, kv ShardedKV) {
+	ctx := t.Context()
+	old, b := newGroup(t, kv)
+	startup, stop := context.WithCancel(ctx)
+	resume, err := old.PrepareElection(startup, false)
+	stop()
+	if err != nil {
+		t.Fatal(err)
+	}
+	take, err := b.PrepareElection(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leader, err := take(ctx)
+	if err != nil || leader.Term() != 2 {
+		t.Fatal("takeover", err)
+	}
+	if _, err = resume(ctx); !errors.Is(err, ErrFenced) {
+		t.Fatal("stale local leader", err)
+	}
+	again, err := b.PrepareElection(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := b.View(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = b.changePhase(ctx, v.Leader); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = again(ctx); !errors.Is(err, ErrFenced) {
+		t.Fatal("resumed frozen leader", err)
+	}
+}

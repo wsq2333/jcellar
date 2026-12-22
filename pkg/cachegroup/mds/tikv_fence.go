@@ -79,11 +79,37 @@ func (l *TiKVShardedLeader) writeTxn(ctx context.Context, slot int, dataKey []by
 	}, formatKey(l.cfg.GroupID), l.leaderKey, l.fenceKey(slot), dataKey)
 }
 
+// PrepareElection validates the group before HA opens any listeners. The
+// returned attempt uses its own context and never trusts a stale local term.
+func (s *TiKVShardedStore) PrepareElection(ctx context.Context, bootstrap bool) (func(context.Context) (*TiKVShardedLeader, error), error) {
+	old, err := openGroup(ctx, s.kv, s.cfg, s.instance, s, bootstrap)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) (*TiKVShardedLeader, error) {
+		if !old.Frozen && old.InstanceID == s.instance {
+			current, err := s.View(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if current.Leader.Frozen || current.Leader.InstanceID != s.instance || current.Leader.Term != old.Term {
+				return nil, ErrFenced
+			}
+		}
+		return s.recoverFrom(ctx, old)
+	}, nil
+}
+
 func (s *TiKVShardedStore) Recover(ctx context.Context) (*TiKVShardedLeader, error) {
 	old, err := openGroup(ctx, s.kv, s.cfg, s.instance, s, false)
 	if err != nil {
 		return nil, err
 	}
+	return s.recoverFrom(ctx, old)
+}
+
+func (s *TiKVShardedStore) recoverFrom(ctx context.Context, old LeaderRecord) (*TiKVShardedLeader, error) {
+	var err error
 	for {
 		if !old.Frozen && old.InstanceID == s.instance {
 			return s.newLeader(old.Term), nil

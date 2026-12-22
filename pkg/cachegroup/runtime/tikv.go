@@ -22,11 +22,22 @@ import (
 	"context"
 	"errors"
 
-	"github.com/wsq2333/jcellar/pkg/cachegroup/mds"
 	"github.com/tikv/client-go/v2/txnkv"
+	"github.com/wsq2333/jcellar/pkg/cachegroup/mds"
 )
 
+func adaptElection[L haLeader](run func(context.Context) (L, error), err error) (electionAttempt, error) {
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) (haLeader, error) { return run(ctx) }, nil
+}
+
 type tikvStoreAdapter struct{ *mds.TiKVStore }
+
+func (a tikvStoreAdapter) prepareElection(ctx context.Context, bootstrap bool) (electionAttempt, error) {
+	return adaptElection(a.PrepareElection(ctx, bootstrap))
+}
 
 func (a tikvStoreAdapter) Initialize(ctx context.Context) (haLeader, error) {
 	return a.TiKVStore.Initialize(ctx)
@@ -36,6 +47,10 @@ func (a tikvStoreAdapter) Recover(ctx context.Context) (haLeader, error) {
 }
 
 type tikvShardedStoreAdapter struct{ *mds.TiKVShardedStore }
+
+func (a tikvShardedStoreAdapter) prepareElection(ctx context.Context, bootstrap bool) (electionAttempt, error) {
+	return adaptElection(a.PrepareElection(ctx, bootstrap))
+}
 
 func (a tikvShardedStoreAdapter) View(ctx context.Context) (mds.CommittedView, error) {
 	v, err := a.TiKVShardedStore.View(ctx)

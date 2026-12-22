@@ -39,7 +39,10 @@ type haLeader interface {
 	Run(context.Context, time.Duration) error
 }
 
+type electionAttempt func(context.Context) (haLeader, error)
+
 type haStore interface {
+	prepareElection(context.Context, bool) (electionAttempt, error)
 	InstanceID() string
 	View(context.Context) (mds.CommittedView, error)
 	Snapshot(context.Context) (cg.TopologySnapshot, error)
@@ -54,6 +57,7 @@ type replica struct {
 	cfg             Config
 	hub             *watchHub
 	electionTimeout time.Duration
+	firstElection   electionAttempt
 	leader          atomic.Pointer[haLeader]
 	view            atomic.Pointer[mds.CommittedView]
 	confirmed       atomic.Pointer[time.Time]
@@ -67,28 +71,46 @@ func (r *replica) identity() peerIdentity {
 	return id
 }
 
-func (r *replica) runElection(ctx context.Context, interval time.Duration) error {
-	bootstrap := r.cfg.HA.Bootstrap
-	timeout := r.electionTimeout
-	if timeout <= 0 {
-		timeout = 11 * time.Second
-	}
-	for ctx.Err() == nil {
-		var leader haLeader
-		var err error
-		if bootstrap {
-			attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
-			leader, err = r.Initialize(attempt)
-			cancel()
-			if err == nil || errors.Is(err, mds.ErrFenced) {
-				bootstrap = false
-			}
-		} else {
-			// Bound a single election round, including the full takeover window.
-			attempt, cancel := context.WithTimeout(ctx, timeout)
-			leader, err = r.Recover(attempt)
-			cancel()
+func fatalElectionError(err error) bool {
+	return errors.Is(err, mds.ErrCorrupt) || errors.Is(err, cg.Invalid) || errors.Is(err, cg.Unsupported)
+}
+
+// A missing group is transient for a follower waiting for the bootstrapper.
+func (r *replica) prepare(ctx context.Context, bootstrap bool) (electionAttempt, error) {
+	for {
+		attempt, cancel := context.WithTimeout(ctx, r.electionTimeout)
+		run, err := r.prepareElection(attempt, bootstrap)
+		cancel()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
+		if err == nil || fatalElectionError(err) {
+			return run, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+}
+
+func (r *replica) runElection(ctx context.Context, interval time.Duration) error {
+	run := r.firstElection
+	r.firstElection = nil
+	for ctx.Err() == nil {
+		if run == nil {
+			var err error
+			run, err = r.prepare(ctx, false)
+			if err != nil {
+				return err
+			}
+		}
+		// Validation must not consume any of the takeover observation window.
+		attempt, cancel := context.WithTimeout(ctx, r.electionTimeout)
+		leader, err := run(attempt)
+		cancel()
+		run = nil
 		if err == nil {
 			lp := leader
 			r.leader.Store(&lp)
@@ -97,7 +119,7 @@ func (r *replica) runElection(ctx context.Context, interval time.Duration) error
 			r.leader.CompareAndSwap(&lp, nil)
 			log.Printf("cachegroup relinquished instance=%q term=%d", r.InstanceID(), leader.Term())
 		}
-		if errors.Is(err, mds.ErrCorrupt) || errors.Is(err, cg.Invalid) || errors.Is(err, cg.Unsupported) {
+		if fatalElectionError(err) {
 			return err
 		}
 		select {
@@ -239,7 +261,15 @@ func (c Config) serveReplica(ctx context.Context, k credentials, store haStore, 
 	if err != nil {
 		return err
 	}
+	if electionTimeout <= 0 {
+		electionTimeout = 11 * time.Second
+	}
 	r := &replica{haStore: store, peers: peers, cfg: c, hub: newWatchHub(), electionTimeout: electionTimeout}
+	// Fetch reads the store directly. Gate listeners as well as Watch and ready.
+	r.firstElection, err = r.prepare(ctx, c.HA.Bootstrap)
+	if err != nil {
+		return err
+	}
 	reg, metrics := newMetrics()
 	receiptMetrics(metrics, store)
 	metrics.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "mds_leader_term", Help: "Local active leader term, zero on followers."}, func() float64 { return float64(r.identity().Term) }),

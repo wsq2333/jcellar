@@ -178,6 +178,9 @@ func TestTiKVFormatFailsClosed(t *testing.T) {
 				}
 			}
 			before := maps.Clone(kv.data)
+			if run, err := b.PrepareElection(ctx, false); err == nil || run != nil || !maps.EqualFunc(before, kv.data, bytes.Equal) {
+				t.Fatal("HA startup accepted", problem, err)
+			}
 			if _, err := b.Initialize(ctx); err == nil || !maps.EqualFunc(before, kv.data, bytes.Equal) {
 				t.Fatal(problem, err)
 			}
