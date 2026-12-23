@@ -1,0 +1,676 @@
+diff --git a/cmd/mount.go b/cmd/mount.go
+index 9024170a..6621aef5 100644
+--- a/cmd/mount.go
++++ b/cmd/mount.go
+@@ -33,6 +33,7 @@ import (
+ 	"strings"
+ 	"time"
+ 
++	cgruntime "github.com/wsq2333/jcellar/pkg/cachegroup/runtime"
+ 	"github.com/juicedata/juicefs/pkg/object"
+ 	"github.com/prometheus/client_golang/prometheus"
+ 	"github.com/prometheus/client_golang/prometheus/collectors"
+@@ -78,7 +79,7 @@ $ juicefs mount redis://localhost /mnt/jfs -d --read-only
+ 
+ # Disable metadata backup
+ $ juicefs mount redis://localhost /mnt/jfs --backup-meta 0`,
+-		Flags: expandFlags(mountFlags(), clientFlags(1.0), shareInfoFlags()),
++		Flags: expandFlags(mountFlags(), clientFlags(1.0), shareInfoFlags(), []cli.Flag{&cli.StringFlag{Name: "cache-group-config", Usage: "path to remote read-only cache group configuration"}}),
+ 	}
+ }
+ 
+@@ -598,6 +599,13 @@ func mount(c *cli.Context) error {
+ 	var metaCli meta.Meta
+ 	var blob object.ObjectStorage
+ 	metaConf := getMetaConf(c, mp, c.Bool("read-only") || utils.StringContains(strings.Split(c.String("o"), ","), "ro"))
++	cacheConfig := c.String("cache-group-config")
++	if cacheConfig != "" {
++		if !metaConf.ReadOnly || c.Bool("writeback") || c.Bool("check-storage") || c.IsSet("bucket") || c.IsSet("storage") {
++			return fmt.Errorf("cache group requires a read-only mount with the volume storage binding; writeback and the writable storage probe are incompatible")
++		}
++		metaConf.NoBGJob = true
++	}
+ 	if runtime.GOOS == "windows" {
+ 		metaConf.CaseInsensi = !c.Bool("case-sensitive")
+ 	}
+@@ -613,10 +621,20 @@ func mount(c *cli.Context) error {
+ 	}
+ 
+ 	chunkConf := getChunkConf(c, format)
++	if cacheConfig != "" {
++		chunkConf.CacheDir = "memory"
++		chunkConf.CacheSize = 0
++		chunkConf.Prefetch = 0
++	}
+ 	vfsConf := getVfsConf(c, metaConf, format, chunkConf)
++	vfsConf.CacheGroupEnabled = cacheConfig != ""
+ 	setFuseOption(c, format, vfsConf)
+ 	if stage == 0 || stage == 3 {
+-		blob, err = NewReloadableStorage(format, metaCli, updateFormat(c))
++		if cacheConfig != "" {
++			blob = remoteMountStorage{}
++		} else {
++			blob, err = NewReloadableStorage(format, metaCli, updateFormat(c))
++		}
+ 		if err != nil {
+ 			return fmt.Errorf("object storage: %s", err)
+ 		}
+@@ -677,7 +695,24 @@ func mount(c *cli.Context) error {
+ 	registerer, registry := wrapRegister(c, mp, format.Name)
+ 
+ 	store := chunk.NewCachedStore(blob, *chunkConf, registerer)
+-	registerMetaMsg(metaCli, store, chunkConf)
++	if cacheConfig == "" {
++		registerMetaMsg(metaCli, store, chunkConf)
++	} else {
++		reader, closeRemote, err := cgruntime.StartMountWithMetrics(context.Background(), cacheConfig, toJCellarFormat(format), registerer)
++		if err != nil {
++			return fmt.Errorf("cache group startup: %w", err)
++		}
++		defer closeRemote()
++		vfsConf.RemoteRead = reader.ReadMapping
++		vfsConf.RemoteReadTimeout = reader.Timeout
++		metaCli.OnReload(func(f *meta.Format) error {
++			if f.Name != format.Name || f.UUID != format.UUID || f.Storage != format.Storage || f.Bucket != format.Bucket || f.BlockSize != format.BlockSize || f.HashPrefix != format.HashPrefix || f.Compression != format.Compression || f.EncryptKey != format.EncryptKey || f.Shards != format.Shards || !reflect.DeepEqual(f.Tiers, format.Tiers) {
++				closeRemote()
++				return fmt.Errorf("cache group volume binding changed; remount required")
++			}
++			return nil
++		})
++	}
+ 
+ 	err = metaCli.NewSession(true)
+ 	if err != nil {
+diff --git a/cmd/mount_unix.go b/cmd/mount_unix.go
+index 62e7f27d..ca016ef2 100644
+--- a/cmd/mount_unix.go
++++ b/cmd/mount_unix.go
+@@ -718,6 +718,9 @@ func canShutdownGracefully(mp string, newConf *vfs.Config) bool {
+ 		}
+ 		return false
+ 	}
++	if oldConf.CacheGroupEnabled || newConf.CacheGroupEnabled {
++		return false
++	}
+ 	if oldConf.Pid == 0 || oldConf.CommPath == "" {
+ 		logger.Infof("mount point %q is not ready for upgrade, mount on top of it", mp)
+ 		return false
+diff --git a/pkg/vfs/accesslog.go b/pkg/vfs/accesslog.go
+index c5761774..db9f90f0 100644
+--- a/pkg/vfs/accesslog.go
++++ b/pkg/vfs/accesslog.go
+@@ -29,6 +29,7 @@ import (
+ )
+ 
+ var (
++	readPathDurations     = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "fuse_read_path_seconds", Help: "FUSE read and getattr latency.", Buckets: prometheus.ExponentialBuckets(0.00001, 1.8, 29)}, []string{"method"})
+ 	opsDurationsHistogram = prometheus.NewHistogram(prometheus.HistogramOpts{
+ 		Name:    "fuse_ops_durations_histogram_seconds",
+ 		Help:    "Operations latency distributions.",
+@@ -66,6 +67,9 @@ func init() {
+ func logit(ctx Context, method string, err syscall.Errno, format string, args ...interface{}) {
+ 	used := ctx.Duration()
+ 	opsDurationsHistogram.Observe(used.Seconds())
++	if method == "read" || method == "getattr" {
++		readPathDurations.WithLabelValues(method).Observe(used.Seconds())
++	}
+ 	opsTotal.WithLabelValues(method).Inc()
+ 	opsDurations.WithLabelValues(method).Add(used.Seconds())
+ 	if err != 0 {
+diff --git a/pkg/vfs/fill.go b/pkg/vfs/fill.go
+index 2e00efb3..617bd420 100644
+--- a/pkg/vfs/fill.go
++++ b/pkg/vfs/fill.go
+@@ -355,7 +355,7 @@ type sliceIterator struct {
+ 	chunkCnt uint32
+ 	stat     *CacheResponse
+ 
+-	err            error
++	err            error // traversal only, owned by the iterator goroutine
+ 	nextChunkIndex uint32
+ 	nextSliceIndex uint64
+ 	sliceOffset    uint64 // offset within chunk
+@@ -378,11 +378,6 @@ func (iter *sliceIterator) overlapsRange(start, end uint64) bool {
+ }
+ 
+ func (iter *sliceIterator) hasNext() bool {
+-	if iter.err != nil {
+-		logger.Error(iter.err)
+-		iter.err = nil
+-	}
+-
+ 	if iter.ctx.Canceled() {
+ 		iter.err = iter.ctx.Err()
+ 		return false
+@@ -403,7 +398,6 @@ func (iter *sliceIterator) hasNext() bool {
+ 		iter.sliceOffset = 0
+ 		if st := iter.mClient.Read(iter.ctx, iter.ino, iter.nextChunkIndex, &iter.slices); st != 0 {
+ 			iter.err = fmt.Errorf("get slices of inode %d index %d error: %d", iter.ino, iter.nextChunkIndex, st)
+-			logger.Error(iter.err)
+ 			return false
+ 		}
+ 		iter.nextChunkIndex++
+@@ -444,6 +438,20 @@ func (iter *sliceIterator) Iterate(handler sliceHandler, concurrent chan token)
+ 	if handler == nil {
+ 		return fmt.Errorf("handler not set")
+ 	}
++	// Keep one handler failure for the caller. A failed slice must not
++	// stop traversal or overwrite a metadata error or cancellation.
++	var firstErr error
++	var once sync.Once
++	handle := func(s meta.Slice, parts []chunk.Range) {
++		if err := handler(s, parts); err != nil {
++			err = fmt.Errorf("inode %d slice %d : %w", iter.ino, s.Id, err)
++			once.Do(func() { firstErr = err })
++			if err != firstErr {
++				logger.Error(err)
++			}
++		}
++	}
++
+ 	var wg sync.WaitGroup
+ 	for iter.hasNext() {
+ 		s, parts := iter.next()
+@@ -465,18 +473,23 @@ func (iter *sliceIterator) Iterate(handler sliceHandler, concurrent chan token)
+ 					<-concurrent
+ 					wg.Done()
+ 				}()
+-				if err := handler(s, parts); err != nil {
+-					iter.err = fmt.Errorf("inode %d slice %d : %w", iter.ino, s.Id, err)
+-				}
++				handle(s, parts)
+ 			}()
+ 		default:
+-			if err := handler(s, parts); err != nil {
+-				iter.err = fmt.Errorf("inode %d slice %d : %w", iter.ino, s.Id, err)
+-			}
++			handle(s, parts)
+ 		}
+ 	}
+ 	wg.Wait()
+-	return iter.err
++	if iter.err == nil && iter.ctx.Canceled() {
++		iter.err = iter.ctx.Err()
++	}
++	if iter.err != nil {
++		if firstErr != nil {
++			logger.Error(firstErr)
++		}
++		return iter.err
++	}
++	return firstErr
+ }
+ 
+ func newSliceIterator(ctx meta.Context, mClient meta.Meta, ino Ino, size uint64, stat *CacheResponse, ranges []ByteRange) *sliceIterator {
+diff --git a/pkg/vfs/reader.go b/pkg/vfs/reader.go
+index 50b3030d..a5c01ed3 100644
+--- a/pkg/vfs/reader.go
++++ b/pkg/vfs/reader.go
+@@ -18,7 +18,9 @@ package vfs
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
++	"io"
+ 	"runtime"
+ 	"sort"
+ 	"sync"
+@@ -26,6 +28,7 @@ import (
+ 	"syscall"
+ 	"time"
+ 
++	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
+ 	"github.com/juicedata/juicefs/pkg/chunk"
+ 	"github.com/juicedata/juicefs/pkg/meta"
+ 	"github.com/juicedata/juicefs/pkg/utils"
+@@ -96,6 +99,8 @@ type sliceReader struct {
+ 	file       *fileReader
+ 	block      *frange
+ 	state      sstate
++	metaTries  uint32
++	readErr    syscall.Errno // remote failure belongs to this page, not the open file
+ 	page       *chunk.Page
+ 	pageUsed   bool
+ 	indx       uint32
+@@ -127,7 +132,7 @@ func (s *sliceReader) done(err syscall.Errno, delay time.Duration) {
+ 		}
+ 		f.err = err
+ 	}
+-	if f.shouldStop() {
++	if f.shouldStop() || s.readErr != 0 {
+ 		s.state = INVALID
+ 	}
+ 
+@@ -167,30 +172,62 @@ func (s *sliceReader) run() {
+ 	if s.state != NEW || f.shouldStop() {
+ 		s.done(0, 0)
+ 	}
++	if f.r.remote != nil && readExpired(s.ctx) {
++		s.readErr = syscall.EIO
++		s.done(0, 0)
++	}
+ 	s.state = BUSY
+ 	indx := s.indx
+ 	inode := f.inode
+ 	f.Unlock()
+ 
+ 	var slices []meta.Slice
+-	err := f.r.m.Read(meta.Background(), inode, indx, &slices)
++	var err syscall.Errno
++	if f.r.remote != nil {
++		mctx := meta.WrapContext(s.ctx)
++		err = f.r.m.Read(mctx, inode, indx, &slices)
++		mctx.Cancel()
++	} else {
++		err = f.r.m.Read(meta.Background(), inode, indx, &slices)
++	}
+ 	f.Lock()
+ 	length := f.length
+ 	if s.state != BUSY || f.shouldStop() {
+ 		s.done(0, 0)
+ 	}
++	if f.r.remote != nil && readExpired(s.ctx) {
++		s.readErr = syscall.EIO
++		s.done(0, 0)
++	}
+ 	if err == syscall.ENOENT {
+ 		s.done(err, 0)
+ 	} else if err != 0 {
+-		f.tried++
+-		trycnt := f.tried
++		var trycnt uint32
++		if f.r.remote != nil {
++			s.metaTries++
++			trycnt = s.metaTries
++		} else {
++			f.tried++
++			trycnt = f.tried
++		}
+ 		if trycnt > f.r.maxRetries {
++			if f.r.remote != nil {
++				s.readErr = syscall.EIO
++				s.done(0, 0)
++			}
+ 			s.done(syscall.EIO, 0)
+ 		} else {
+-			s.done(0, retry_time(trycnt))
++			delay := retry_time(trycnt)
++			// Do not race a retry timer against cancellation at the same instant.
++			if end, ok := s.ctx.Deadline(); ok && delay >= time.Until(end) {
++				s.readErr = syscall.EIO
++				s.done(0, 0)
++			}
++			s.done(0, delay)
+ 		}
+ 	}
+ 
++	s.metaTries = 0
+ 	s.currentPos = 0
+ 	if s.block.off > length {
+ 		s.block.len = 0
+@@ -213,15 +250,27 @@ func (s *sliceReader) run() {
+ 	s.pageUsed = true
+ 	f.Unlock()
+ 	defer p.Release()
+-	var n int
+-
+ 	ctx := context.WithValue(s.ctx, meta.CtxKey("inode"), inode) // Output inode in log for debugging
+-	n = f.r.Read(ctx, p, slices, (uint32(s.block.off))%meta.ChunkSize)
++	n, readErr := f.r.Read(ctx, p, slices, (uint32(s.block.off))%meta.ChunkSize)
+ 
+ 	f.Lock()
++	if f.r.remote != nil && errors.Is(readErr, cg.Denied) {
++		// An invalidation racing a definitive denial cannot reopen the request.
++		s.readErr = syscall.EACCES
++		s.done(0, 0)
++	}
+ 	if s.state != BUSY || f.shouldStop() {
+ 		s.done(0, 0)
+ 	}
++	if f.r.remote != nil && (readErr != nil || n != int(need) || readExpired(ctx)) {
++		// Reader has exhausted its authorized fallback paths. Retrying here
++		// would repeat denials and give the same read a fresh budget.
++		s.readErr = syscall.EIO
++		if errors.Is(readErr, context.Canceled) || errors.Is(readErr, cg.Canceled) {
++			s.readErr = syscall.EINTR
++		}
++		s.done(0, 0)
++	}
+ 	if n == int(need) {
+ 		s.state = READY
+ 		s.currentPos = uint32(n)
+@@ -275,6 +324,9 @@ func (s *sliceReader) drop() {
+ }
+ 
+ func (s *sliceReader) delete() {
++	if s.file.r.remote != nil {
++		s.cancel()
++	}
+ 	*(s.prev) = s.next
+ 	if s.next != nil {
+ 		s.next.prev = s.prev
+@@ -318,9 +370,17 @@ func (f *fileReader) GetLength() uint64 {
+ }
+ 
+ // protected by f
+-func (f *fileReader) newSlice(block *frange) *sliceReader {
++func (f *fileReader) newSlice(block *frange, deadline time.Time) *sliceReader {
+ 	s := &sliceReader{}
+-	s.ctx, s.cancel = context.WithCancel(context.Background())
++	// A shared page must outlive cancellation of any one waiter.
++	if f.r.remote != nil {
++		if deadline.IsZero() {
++			deadline = time.Now().Add(f.r.remoteTimeout)
++		}
++		s.ctx, s.cancel = context.WithDeadline(context.Background(), deadline)
++	} else {
++		s.ctx, s.cancel = context.WithCancel(context.Background())
++	}
+ 	s.file = f
+ 	s.lastAccess = time.Now()
+ 	s.indx = uint32(block.off / meta.ChunkSize)
+@@ -442,7 +502,7 @@ func (f *fileReader) checkReadahead(block *frange) int {
+ 	}
+ 	if ses.readahead >= f.r.blockSize {
+ 		ahead := frange{block.end(), ses.readahead}
+-		f.readAhead(&ahead)
++		f.readAhead(&ahead, time.Time{})
+ 	}
+ 	if block.end() > ses.lastOffset {
+ 		ses.lastOffset = block.end()
+@@ -537,7 +597,7 @@ func (f *fileReader) splitRange(block *frange) []uint64 {
+ }
+ 
+ // protected by f
+-func (f *fileReader) readAhead(block *frange) {
++func (f *fileReader) readAhead(block *frange, deadline time.Time) {
+ 	f.visit(func(r *sliceReader) bool {
+ 		if r.state.valid() && r.block.off <= block.off && r.block.end() > block.off {
+ 			if r.state == READY && block.len > f.r.blockSize && r.block.off == block.off && r.block.off%f.r.blockSize == 0 {
+@@ -557,9 +617,9 @@ func (f *fileReader) readAhead(block *frange) {
+ 		if block.len < f.r.blockSize {
+ 			block.len += f.r.blockSize - block.end()%f.r.blockSize // align to end of a block
+ 		}
+-		f.newSlice(block)
++		f.newSlice(block, deadline)
+ 		if block.len > 0 {
+-			f.readAhead(block)
++			f.readAhead(block, deadline)
+ 		}
+ 	}
+ }
+@@ -569,7 +629,7 @@ type req struct {
+ 	s *sliceReader
+ }
+ 
+-func (f *fileReader) prepareRequests(ranges []uint64) []*req {
++func (f *fileReader) prepareRequests(ranges []uint64, deadline time.Time) []*req {
+ 	var reqs []*req
+ 	edges := len(ranges)
+ 	for i := 0; i < edges-1; i++ {
+@@ -587,7 +647,7 @@ func (f *fileReader) prepareRequests(ranges []uint64) []*req {
+ 		})
+ 		if !added {
+ 			for b.len > 0 {
+-				s := f.newSlice(&b)
++				s := f.newSlice(&b, deadline)
+ 				s.refs++
+ 				reqs = append(reqs, &req{frange{0, s.block.len}, s})
+ 			}
+@@ -600,7 +660,7 @@ func (f *fileReader) shouldStop() bool {
+ 	return f.err != 0 || f.closing
+ }
+ 
+-func (f *fileReader) waitForIO(ctx meta.Context, reqs []*req, buf []byte) (int, syscall.Errno) {
++func (f *fileReader) waitForIO(ctx meta.Context, reqs []*req, buf []byte, deadline time.Time) (int, syscall.Errno) {
+ 	start := time.Now()
+ 	// Recheck all requests after any wait: a ready slice may be refreshed while the lock is released.
+ 	for waited := true; waited; {
+@@ -609,7 +669,17 @@ func (f *fileReader) waitForIO(ctx meta.Context, reqs []*req, buf []byte) (int,
+ 			s := req.s
+ 			for s.state != READY && uint64(s.currentPos) < s.block.len {
+ 				waited = true
+-				if s.cond.WaitWithTimeout(time.Second) {
++				if s.readErr != 0 {
++					return 0, s.readErr
++				}
++				wait := time.Second
++				if !deadline.IsZero() {
++					if eno := readInterrupted(ctx, deadline); eno != 0 {
++						return 0, eno
++					}
++					wait = min(100*time.Millisecond, time.Until(deadline))
++				}
++				if s.cond.WaitWithTimeout(wait) && deadline.IsZero() {
+ 					if ctx.Canceled() {
+ 						logger.Warnf("read %d interrupted after %s", f.inode, time.Since(start))
+ 						return 0, syscall.EINTR
+@@ -622,6 +692,11 @@ func (f *fileReader) waitForIO(ctx meta.Context, reqs []*req, buf []byte) (int,
+ 		}
+ 	}
+ 
++	if !deadline.IsZero() {
++		if eno := readInterrupted(ctx, deadline); eno != 0 {
++			return 0, eno
++		}
++	}
+ 	var n int
+ 	for _, req := range reqs {
+ 		s := req.s
+@@ -640,10 +715,54 @@ func (f *fileReader) waitForIO(ctx meta.Context, reqs []*req, buf []byte) (int,
+ }
+ 
+ func (f *fileReader) Read(ctx meta.Context, offset uint64, buf []byte) (int, syscall.Errno) {
++	if f.r.remote == nil {
++		return f.read(ctx, offset, buf, time.Time{})
++	}
++	deadline := time.Now().Add(f.r.remoteTimeout)
++	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
++		deadline = d
++	}
++	// Re-resolving a changed range must not renew the request timeout.
++	for {
++		if eno := readInterrupted(ctx, deadline); eno != 0 {
++			return 0, eno
++		}
++		n, err := f.read(ctx, offset, buf, deadline)
++		if err != syscall.EAGAIN {
++			return n, err
++		}
++	}
++}
++
++// A timer callback can run after the absolute deadline has passed.
++func readExpired(ctx context.Context) bool {
++	d, ok := ctx.Deadline()
++	return ctx.Err() != nil || ok && !time.Now().Before(d)
++}
++
++func readInterrupted(ctx meta.Context, deadline time.Time) syscall.Errno {
++	if !time.Now().Before(deadline) {
++		return syscall.EIO
++	}
++	if ctx.Canceled() {
++		return syscall.EINTR
++	}
++	return 0
++}
++
++func (f *fileReader) read(ctx meta.Context, offset uint64, buf []byte, deadline time.Time) (int, syscall.Errno) {
+ 	if f.r.readBufferUsed() > f.r.bufferSize {
+-		time.Sleep(time.Millisecond * 10)             // slow down
+-		for f.r.readBufferUsed() > f.r.bufferSize*2 { // readahead uses 80% of buffer, stop here to avoid OOM
+-			time.Sleep(time.Millisecond * 100)
++		for delay := 10 * time.Millisecond; ; delay = 100 * time.Millisecond {
++			if !deadline.IsZero() {
++				if eno := readInterrupted(ctx, deadline); eno != 0 {
++					return 0, eno
++				}
++				delay = min(delay, time.Until(deadline))
++			}
++			time.Sleep(delay)
++			if f.r.readBufferUsed() <= f.r.bufferSize*2 {
++				break
++			}
+ 		}
+ 	}
+ 	f.Lock()
+@@ -651,6 +770,11 @@ func (f *fileReader) Read(ctx meta.Context, offset uint64, buf []byte) (int, sys
+ 	f.acquire()
+ 	defer f.release()
+ 
++	if !deadline.IsZero() {
++		if eno := readInterrupted(ctx, deadline); eno != 0 {
++			return 0, eno
++		}
++	}
+ 	if f.shouldStop() {
+ 		return 0, f.err
+ 	}
+@@ -671,21 +795,21 @@ func (f *fileReader) Read(ctx meta.Context, offset uint64, buf []byte) (int, sys
+ 		if f.length < lastBS {
+ 			lastblock = frange{0, f.length}
+ 		}
+-		f.readAhead(&lastblock)
++		f.readAhead(&lastblock, deadline)
+ 	}
+ 	ranges := f.splitRange(block)
+-	reqs := f.prepareRequests(ranges)
++	reqs := f.prepareRequests(ranges, deadline)
+ 	defer func() {
+ 		for _, req := range reqs {
+ 			s := req.s
+ 			s.refs--
+-			if s.refs == 0 && s.state == INVALID {
+-				s.delete()
++			if s.refs == 0 && (s.state == INVALID || f.r.remote != nil && s.state != READY) {
++				s.drop()
+ 			}
+ 		}
+ 	}()
+ 	f.checkReadahead(block)
+-	return f.waitForIO(ctx, reqs, buf)
++	return f.waitForIO(ctx, reqs, buf, deadline)
+ }
+ 
+ func (f *fileReader) visit(fn func(s *sliceReader) bool) {
+@@ -709,7 +833,11 @@ func (f *fileReader) Close(ctx meta.Context) {
+ 	f.Unlock()
+ }
+ 
++type remoteReadFunc func(context.Context, cg.SliceMapping, uint32, []byte) (int, error)
++
+ type dataReader struct {
++	remote        remoteReadFunc
++	remoteTimeout time.Duration
+ 	sync.Mutex
+ 	m              meta.Meta
+ 	store          chunk.ChunkStore
+@@ -729,6 +857,8 @@ func NewDataReader(conf *Config, m meta.Meta, store chunk.ChunkStore) DataReader
+ 	}
+ 	readAheadMax := min(conf.Chunk.Readahead, readAheadTotal)
+ 	r := &dataReader{
++		remote:         conf.RemoteRead,
++		remoteTimeout:  conf.RemoteReadTimeout,
+ 		m:              m,
+ 		store:          store,
+ 		files:          make(map[Ino]*fileReader),
+@@ -837,6 +967,19 @@ func (r *dataReader) readSlice(ctx context.Context, s *meta.Slice, page *chunk.P
+ 		return nil
+ 	}
+ 
++	if r.remote != nil {
++		if readExpired(ctx) {
++			if err := ctx.Err(); err != nil {
++				return err
++			}
++			return context.DeadlineExceeded
++		}
++		n, err := r.remote(ctx, cg.SliceMapping{ID: s.Id, Size: s.Size, Offset: s.Off, Length: s.Len}, uint32(off), buf)
++		if err == nil && n != len(buf) {
++			return io.ErrUnexpectedEOF
++		}
++		return err
++	}
+ 	reader := r.store.NewReader(s.Id, int(s.Size))
+ 	for read < len(buf) {
+ 		p := page.Slice(read, len(buf)-read)
+@@ -853,7 +996,7 @@ func (r *dataReader) readSlice(ctx context.Context, s *meta.Slice, page *chunk.P
+ 	return nil
+ }
+ 
+-func (r *dataReader) Read(ctx context.Context, page *chunk.Page, slices []meta.Slice, offset uint32) int {
++func (r *dataReader) Read(ctx context.Context, page *chunk.Page, slices []meta.Slice, offset uint32) (int, error) {
+ 	if len(slices) > 16 {
+ 		return r.readManySlices(ctx, page, slices, offset)
+ 	}
+@@ -883,18 +1026,18 @@ func (r *dataReader) Read(ctx context.Context, page *chunk.Page, slices []meta.S
+ 	var err error
+ 	// wait for all goroutine to return, otherwise they may access invalid memory
+ 	for waits > 0 {
+-		if e := <-errs; e != nil {
++		if e := <-errs; e != nil && (err == nil || errors.Is(e, cg.Denied)) {
+ 			err = e
+ 		}
+ 		waits--
+ 	}
+ 	if err != nil {
+-		return 0
++		return 0, err
+ 	}
+-	return read
++	return read, nil
+ }
+ 
+-func (r *dataReader) readManySlices(ctx context.Context, page *chunk.Page, slices []meta.Slice, offset uint32) int {
++func (r *dataReader) readManySlices(ctx context.Context, page *chunk.Page, slices []meta.Slice, offset uint32) (int, error) {
+ 	read := 0
+ 	var pos uint32
+ 	var err error
+@@ -935,17 +1078,17 @@ SLICES:
+ 	}
+ 	// wait for all jobs done, otherwise they may access invalid memory
+ 	for waits > 0 {
+-		if e := <-errs; e != nil {
++		if e := <-errs; e != nil && (err == nil || errors.Is(e, cg.Denied)) {
+ 			err = e
+ 		}
+ 		waits--
+ 	}
+ 	if err != nil {
+-		return 0
++		return 0, err
+ 	}
+ 	for read < size {
+ 		buf[read] = 0
+ 		read++
+ 	}
+-	return read
++	return read, nil
+ }
+diff --git a/pkg/vfs/vfs.go b/pkg/vfs/vfs.go
+index a750895d..d387136d 100644
+--- a/pkg/vfs/vfs.go
++++ b/pkg/vfs/vfs.go
+@@ -122,7 +122,10 @@ type SecurityConfig struct {
+ }
+ 
+ type Config struct {
+-	Meta *meta.Config
++	CacheGroupEnabled bool           `json:",omitempty"`
++	RemoteRead        remoteReadFunc `json:"-"`
++	RemoteReadTimeout time.Duration  `json:"-"`
++	Meta              *meta.Config
+ 	// Format is the startup snapshot; Meta.GetFormat returns the current one
+ 	Format               meta.Format
+ 	Chunk                *chunk.Config
+@@ -1413,7 +1416,7 @@ func InitMetrics(registerer prometheus.Registerer) {
+ 	}
+ 	registerer.MustRegister(readSizeHistogram)
+ 	registerer.MustRegister(writtenSizeHistogram)
+-	registerer.MustRegister(opsDurationsHistogram)
++	registerer.MustRegister(opsDurationsHistogram, readPathDurations)
+ 	registerer.MustRegister(opsTotal)
+ 	registerer.MustRegister(opsDurations)
+ 	registerer.MustRegister(opsIOErrors)

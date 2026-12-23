@@ -1,0 +1,59 @@
+# Non-standalone Mount Pod values overlay for official juicefs-csi-driver (>= 0.34.0).
+# Matches production single-FUSE-per-node layout: hostNetwork, OnDelete, ROX,
+# and zero redundant local disk cache on compute nodes.
+mountMode: process
+driverName: csi.juicefs.com
+kubeletDir: /var/lib/kubelet
+controller:
+  enabled: true
+  replicas: 1
+node:
+  updateStrategy:
+    type: OnDelete
+  hostNetwork: true
+  storageClassShareMount: true
+  fsShareMount: true
+  resources:
+    requests:
+      cpu: "1"
+      memory: 4Gi
+    limits:
+      cpu: "16"
+      memory: 34Gi
+  extraVolumes:
+    - name: jcellar-mount
+      secret:
+        secretName: ${MOUNT_SECRET}
+        defaultMode: 256
+  extraVolumeMounts:
+    - name: jcellar-mount
+      mountPath: /run/group
+      readOnly: true
+---
+# Example static ReadOnlyMany PV consuming the jcellar fs_cache pool.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: ${PV_NAME}
+spec:
+  capacity:
+    storage: 100Ti
+  volumeMode: Filesystem
+  accessModes: [ReadOnlyMany]
+  persistentVolumeReclaimPolicy: Retain
+  mountOptions:
+    - ro
+    - cache-group-config=/run/group/config.json
+    - cache-size=0
+    - no-bgjob
+    - no-usage-report
+    - backup-meta=0
+  csi:
+    driver: csi.juicefs.com
+    volumeHandle: ${PV_NAME}
+    readOnly: true
+    nodePublishSecretRef:
+      name: ${VOLUME_SECRET}
+      namespace: ${NAMESPACE}
+    volumeAttributes:
+      subPath: "${SUBPATH}"

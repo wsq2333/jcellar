@@ -82,6 +82,18 @@ func BenchmarkDiskRead(b *testing.B) {
 }
 
 func BenchmarkDiskPublish(b *testing.B) {
+	// Real cache fills publish distinct immutable keys and trigger LRU eviction
+	// once the disk limit is reached.
+	benchmarkDiskPublish(b, false)
+}
+
+func BenchmarkDiskPublishOverwrite(b *testing.B) {
+	// Atomic rename over an existing file triggers ext4 auto_da_alloc writeback
+	// flush on Linux; kept separate from the immutable fill benchmark.
+	benchmarkDiskPublish(b, true)
+}
+
+func benchmarkDiskPublish(b *testing.B, overwrite bool) {
 	const blockSize = 4 << 20 // 4 MiB
 	d, err := openDisk(b.TempDir(), 128<<20)
 	if err != nil {
@@ -93,11 +105,15 @@ func BenchmarkDiskPublish(b *testing.B) {
 	b.SetBytes(blockSize)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		sliceID := uint64(i + 1)
+		if overwrite {
+			sliceID = uint64(i%8 + 1)
+		}
 		blk := block{
 			group: "bench",
 			key: cg.BlockKey{
 				VolumeUUID:  [16]byte{1},
-				SliceID:     uint64(i%8 + 1),
+				SliceID:     sliceID,
 				BlockIndex:  0,
 				BlockLength: blockSize,
 			},

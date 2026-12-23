@@ -1,0 +1,103 @@
+# Multi-node fs_cache pool + single-writer Redis MDS template (sanitized).
+# Use tolerations + nodeAffinity (hostname) instead of nodeSelector when the
+# cache-node marker exists only as a taint (e.g. dedicated=cache:NoSchedule).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jcellar-mds
+  namespace: ${NAMESPACE}
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 0, maxUnavailable: 1}
+  selector:
+    matchLabels: {app: jcellar-mds}
+  template:
+    metadata:
+      labels: {app: jcellar-mds}
+    spec:
+      automountServiceAccountToken: false
+      imagePullSecrets: [{name: ${PULL_SECRET}}]
+      containers:
+        - name: mds
+          image: ${JCELLAR_IMAGE}
+          command: [jcellar-mds, /run/group/config.json]
+          ports:
+            - {name: control, containerPort: 9443}
+            - {name: metrics, containerPort: 9567}
+          readinessProbe:
+            tcpSocket: {port: control}
+          volumeMounts:
+            - {name: config, mountPath: /run/group, readOnly: true}
+      volumes:
+        - name: config
+          secret: {secretName: jcellar-mds-secret, defaultMode: 256}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jcellar-mds
+  namespace: ${NAMESPACE}
+spec:
+  selector: {app: jcellar-mds}
+  ports:
+    - {name: control, port: 9443, targetPort: control}
+    - {name: metrics, port: 9567, targetPort: metrics}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ${NODE_NAME}
+  namespace: ${NAMESPACE}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: jcellar-node, node-id: "${NODE_ID}"}
+  template:
+    metadata:
+      labels: {app: jcellar-node, node-id: "${NODE_ID}"}
+    spec:
+      automountServiceAccountToken: false
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 60
+      imagePullSecrets: [{name: ${PULL_SECRET}}]
+      tolerations:
+        - {key: dedicated, operator: Equal, value: cache, effect: NoSchedule}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: ["${CACHE_NODE_HOSTNAME}"]
+      containers:
+        - name: node
+          image: ${JCELLAR_IMAGE}
+          command: [jcellar-node, /run/group/config.json]
+          ports:
+            - {name: data-http, containerPort: 9444}
+            - {name: data-bin, containerPort: 9445}
+            - {name: metrics, containerPort: 9567}
+          readinessProbe:
+            tcpSocket: {port: data-bin}
+          volumeMounts:
+            - {name: config, mountPath: /run/group, readOnly: true}
+            - {name: nvme1, mountPath: "${NVME_HOST_DIR_1}"}
+            - {name: nvme2, mountPath: "${NVME_HOST_DIR_2}"}
+            - {name: nvme3, mountPath: "${NVME_HOST_DIR_3}"}
+            - {name: nvme4, mountPath: "${NVME_HOST_DIR_4}"}
+      volumes:
+        - name: config
+          secret: {secretName: "${NODE_SECRET}", defaultMode: 256}
+        - name: nvme1
+          hostPath: {path: "${NVME_HOST_DIR_1}", type: DirectoryOrCreate}
+        - name: nvme2
+          hostPath: {path: "${NVME_HOST_DIR_2}", type: DirectoryOrCreate}
+        - name: nvme3
+          hostPath: {path: "${NVME_HOST_DIR_3}", type: DirectoryOrCreate}
+        - name: nvme4
+          hostPath: {path: "${NVME_HOST_DIR_4}", type: DirectoryOrCreate}
