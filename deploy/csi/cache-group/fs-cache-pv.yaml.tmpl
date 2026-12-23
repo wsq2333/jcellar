@@ -10,7 +10,10 @@ spec:
   accessModes: [ReadOnlyMany]
   persistentVolumeReclaimPolicy: Retain
   mountOptions:
-    - ro
+    # juicefs-csi-driver v0.34.0 strips exact "ro" and "read-only" before
+    # invoking mount.juicefs; pass "read-only=true" so the client enters
+    # read-only mode alongside CSI readOnly bind mounts.
+    - read-only=true
     - cache-group-config=/run/group/config.json
     - cache-size=0
     - no-bgjob

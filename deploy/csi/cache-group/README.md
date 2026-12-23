@@ -55,7 +55,12 @@ Only test nodes should carry the label jcellar-fs-client=true.
 Inspect the rendered DaemonSet for the chosen plugin image, --by-process=true,
 OnDelete without rollingUpdate, hostNetwork, Bidirectional kubelet mount and
 the read-only /run/group Secret. Keep mount credentials separate from the
-JuiceFS volume Secret. The driver runs the custom client in its own container.
+JuiceFS volume Secret. Use `read-only=true` in PV `mountOptions` (because
+`juicefs-csi-driver` v0.34.0 strips exact `ro` and `read-only` tokens before
+execing `mount.juicefs`). When `jcellar-node` and `juicefs-csi-node` share a
+host with `hostNetwork: true`, configure a distinct `MetricsListen` port on
+`jcellar-node` (for example `:9568`) to avoid colliding with CSI port `:9567`.
+The driver runs the custom client in its own container.
 Check the live mount's /proc/<pid>/exe against the image client, verify the
 read-only options, compare a known file digest, and require an increase in
 jcellar RPC observations on a cold read. Pod readiness alone is insufficient.
