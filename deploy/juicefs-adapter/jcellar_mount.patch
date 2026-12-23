@@ -1,16 +1,96 @@
+diff --git a/cmd/cache_group_test.go b/cmd/cache_group_test.go
+new file mode 100644
+index 0000000..5384a24
+--- /dev/null
++++ b/cmd/cache_group_test.go
+@@ -0,0 +1,66 @@
++/*
++ * JuiceFS, Copyright 2020 Juicedata, Inc.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package cmd
++
++import (
++	"runtime"
++	"sync/atomic"
++	"testing"
++
++	"github.com/juicedata/juicefs/pkg/meta"
++	"github.com/juicedata/juicefs/pkg/object"
++	"github.com/stretchr/testify/require"
++)
++
++func TestCacheGroupReload(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		change func(*meta.Format)
++	}{
++		{"bucket", func(f *meta.Format) { f.Bucket = "other" }},
++		{"compression", func(f *meta.Format) { f.Compression = "lz4" }},
++		{"tiers", func(f *meta.Format) { f.Tiers[0] = object.Tier{Sc: "other"} }},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			initial := &meta.Format{UUID: "unchanged", Bucket: "data", Tiers: object.Tiers{0: {Sc: "standard"}}}
++			old := initial.Clone()
++			var revoked atomic.Bool
++			exits := 0
++			reload := cacheGroupReload(initial, &revoked, func(code int) {
++				require.True(t, revoked.Load())
++				require.Equal(t, meta.UmountCode, code)
++				exits++
++			})
++			initial.DownloadLimit++
++			require.NoError(t, reload(initial))
++			require.False(t, revoked.Load())
++			tc.change(initial)
++			require.Error(t, reload(initial))
++			require.Error(t, reload(old))
++			require.True(t, revoked.Load())
++			require.Equal(t, 1, exits)
++		})
++	}
++}
++
++func TestCacheGroupMountpoint(t *testing.T) {
++	if runtime.GOOS != "linux" {
++		t.Skip("Linux mount namespace")
++	}
++	require.Error(t, checkCacheMountpoint("/proc"))
++	require.NoError(t, checkCacheMountpoint(t.TempDir()))
++}
 diff --git a/cmd/mount.go b/cmd/mount.go
-index 9024170a..6621aef5 100644
+index 9024170..9b6c38b 100644
 --- a/cmd/mount.go
 +++ b/cmd/mount.go
-@@ -33,6 +33,7 @@ import (
+@@ -31,6 +31,7 @@ import (
+ 	"runtime"
+ 	"strconv"
  	"strings"
++	"sync/atomic"
  	"time"
  
-+	cgruntime "github.com/wsq2333/jcellar/pkg/cachegroup/runtime"
  	"github.com/juicedata/juicefs/pkg/object"
- 	"github.com/prometheus/client_golang/prometheus"
+@@ -38,6 +39,7 @@ import (
  	"github.com/prometheus/client_golang/prometheus/collectors"
-@@ -78,7 +79,7 @@ $ juicefs mount redis://localhost /mnt/jfs -d --read-only
+ 	"github.com/prometheus/client_golang/prometheus/promhttp"
+ 	"github.com/urfave/cli/v2"
++	cgruntime "github.com/wsq2333/jcellar/pkg/cachegroup/runtime"
+ 
+ 	"github.com/juicedata/juicefs/pkg/chunk"
+ 	"github.com/juicedata/juicefs/pkg/meta"
+@@ -78,7 +80,7 @@ $ juicefs mount redis://localhost /mnt/jfs -d --read-only
  
  # Disable metadata backup
  $ juicefs mount redis://localhost /mnt/jfs --backup-meta 0`,
@@ -19,7 +99,22 @@ index 9024170a..6621aef5 100644
  	}
  }
  
-@@ -598,6 +599,13 @@ func mount(c *cli.Context) error {
+@@ -575,6 +577,14 @@ func mount(c *cli.Context) error {
+ 		if mp == "/" {
+ 			logger.Fatalf("should not mount on the root directory")
+ 		}
++		if c.String("cache-group-config") != "" && runtime.GOOS == "linux" {
++			// A stale FUSE mount may block path resolution.
++			if err := utils.WithTimeout(context.Background(), func(context.Context) error {
++				return checkCacheMountpoint(mp)
++			}, 3*time.Second); err != nil {
++				return fmt.Errorf("check cache group mount point: %w", err)
++			}
++		}
+ 		prepareMp(mp)
+ 		if runtime.GOOS == "linux" && c.Bool("update-fstab") && !calledViaMount(os.Args) && !insideContainer() {
+ 			if os.Getuid() != 0 {
+@@ -598,6 +608,13 @@ func mount(c *cli.Context) error {
  	var metaCli meta.Meta
  	var blob object.ObjectStorage
  	metaConf := getMetaConf(c, mp, c.Bool("read-only") || utils.StringContains(strings.Split(c.String("o"), ","), "ro"))
@@ -33,7 +128,7 @@ index 9024170a..6621aef5 100644
  	if runtime.GOOS == "windows" {
  		metaConf.CaseInsensi = !c.Bool("case-sensitive")
  	}
-@@ -613,10 +621,20 @@ func mount(c *cli.Context) error {
+@@ -613,10 +630,20 @@ func mount(c *cli.Context) error {
  	}
  
  	chunkConf := getChunkConf(c, format)
@@ -55,7 +150,7 @@ index 9024170a..6621aef5 100644
  		if err != nil {
  			return fmt.Errorf("object storage: %s", err)
  		}
-@@ -677,7 +695,24 @@ func mount(c *cli.Context) error {
+@@ -677,7 +704,20 @@ func mount(c *cli.Context) error {
  	registerer, registry := wrapRegister(c, mp, format.Name)
  
  	store := chunk.NewCachedStore(blob, *chunkConf, registerer)
@@ -70,19 +165,65 @@ index 9024170a..6621aef5 100644
 +		defer closeRemote()
 +		vfsConf.RemoteRead = reader.ReadMapping
 +		vfsConf.RemoteReadTimeout = reader.Timeout
-+		metaCli.OnReload(func(f *meta.Format) error {
-+			if f.Name != format.Name || f.UUID != format.UUID || f.Storage != format.Storage || f.Bucket != format.Bucket || f.BlockSize != format.BlockSize || f.HashPrefix != format.HashPrefix || f.Compression != format.Compression || f.EncryptKey != format.EncryptKey || f.Shards != format.Shards || !reflect.DeepEqual(f.Tiers, format.Tiers) {
-+				closeRemote()
-+				return fmt.Errorf("cache group volume binding changed; remount required")
-+			}
-+			return nil
-+		})
++		var revoked atomic.Bool
++		vfsConf.RemoteRevoked = revoked.Load
++		metaCli.OnReload(cacheGroupReload(format, &revoked, os.Exit))
 +	}
  
  	err = metaCli.NewSession(true)
  	if err != nil {
+@@ -702,3 +742,49 @@ func mount(c *cli.Context) error {
+ 	logger.Infof("The juicefs mount process exit successfully, mountpoint: %q", metaConf.MountPoint)
+ 	return err
+ }
++
++// A failed unmount must not leave two filesystems stacked at the same path.
++// Check the current mount namespace before prepareMp can attempt recovery.
++func checkCacheMountpoint(mp string) error {
++	resolved, err := filepath.EvalSymlinks(mp)
++	if os.IsNotExist(err) {
++		return nil
++	}
++	if err != nil {
++		return err
++	}
++	table, err := os.Open("/proc/self/mountinfo")
++	if err != nil {
++		return err
++	}
++	defer table.Close()
++	scanner := bufio.NewScanner(table)
++	unescape := strings.NewReplacer("\\040", " ", "\\011", "\t", "\\012", "\n", "\\134", "\\")
++	for scanner.Scan() {
++		fields := strings.Fields(scanner.Text())
++		if len(fields) >= 5 && unescape.Replace(fields[4]) == resolved {
++			return fmt.Errorf("cache group mount point %q still mounted; unmount it first", mp)
++		}
++	}
++	return scanner.Err()
++}
++
++// A reload error alone is retried by meta and leaves READY pages readable.
++// Revoke first, then use the supervisor's terminal unmount path, not its
++// crash restart path. Do not wait for remote I/O or depend on deferred cleanup.
++func cacheGroupReload(initial *meta.Format, revoked *atomic.Bool, exit func(int)) func(*meta.Format) error {
++	bound := initial.Clone()
++	return func(f *meta.Format) error {
++		if !revoked.Load() && f != nil && f.Name == bound.Name && f.UUID == bound.UUID &&
++			f.Storage == bound.Storage && f.Bucket == bound.Bucket && f.BlockSize == bound.BlockSize &&
++			f.HashPrefix == bound.HashPrefix && f.Compression == bound.Compression &&
++			f.EncryptKey == bound.EncryptKey && f.Shards == bound.Shards && reflect.DeepEqual(f.Tiers, bound.Tiers) {
++			return nil
++		}
++		if !revoked.Swap(true) {
++			logger.Errorf("cache group volume binding changed; unmounting")
++			exit(meta.UmountCode)
++		}
++		return fmt.Errorf("cache group volume binding revoked; remount required")
++	}
++}
 diff --git a/cmd/mount_unix.go b/cmd/mount_unix.go
-index 62e7f27d..ca016ef2 100644
+index 62e7f27..dcf5cb5 100644
 --- a/cmd/mount_unix.go
 +++ b/cmd/mount_unix.go
 @@ -718,6 +718,9 @@ func canShutdownGracefully(mp string, newConf *vfs.Config) bool {
@@ -95,8 +236,19 @@ index 62e7f27d..ca016ef2 100644
  	if oldConf.Pid == 0 || oldConf.CommPath == "" {
  		logger.Infof("mount point %q is not ready for upgrade, mount on top of it", mp)
  		return false
+@@ -1062,7 +1065,9 @@ func launchMount(c *cli.Context, mp string, conf *vfs.Config) error {
+ 			if ok := errors.As(err, &exitError); ok {
+ 				if waitStatus, ok := exitError.Sys().(syscall.WaitStatus); ok && waitStatus.ExitStatus() == meta.UmountCode {
+ 					logger.Errorf("received umount exit code")
+-					_ = doUmount(mp, true)
++					if err := doUmount(mp, true); err != nil && conf.CacheGroupEnabled {
++						return fmt.Errorf("cache group unmount %q failed: %w", mp, err)
++					}
+ 					return nil
+ 				}
+ 			}
 diff --git a/pkg/vfs/accesslog.go b/pkg/vfs/accesslog.go
-index c5761774..db9f90f0 100644
+index c576177..db9f90f 100644
 --- a/pkg/vfs/accesslog.go
 +++ b/pkg/vfs/accesslog.go
 @@ -29,6 +29,7 @@ import (
@@ -118,7 +270,7 @@ index c5761774..db9f90f0 100644
  	opsDurations.WithLabelValues(method).Add(used.Seconds())
  	if err != 0 {
 diff --git a/pkg/vfs/fill.go b/pkg/vfs/fill.go
-index 2e00efb3..617bd420 100644
+index 2e00efb..617bd42 100644
 --- a/pkg/vfs/fill.go
 +++ b/pkg/vfs/fill.go
 @@ -355,7 +355,7 @@ type sliceIterator struct {
@@ -203,7 +355,7 @@ index 2e00efb3..617bd420 100644
  
  func newSliceIterator(ctx meta.Context, mClient meta.Meta, ino Ino, size uint64, stat *CacheResponse, ranges []ByteRange) *sliceIterator {
 diff --git a/pkg/vfs/reader.go b/pkg/vfs/reader.go
-index 50b3030d..a5c01ed3 100644
+index 50b3030..f42524f 100644
 --- a/pkg/vfs/reader.go
 +++ b/pkg/vfs/reader.go
 @@ -18,7 +18,9 @@ package vfs
@@ -216,14 +368,14 @@ index 50b3030d..a5c01ed3 100644
  	"runtime"
  	"sort"
  	"sync"
-@@ -26,6 +28,7 @@ import (
- 	"syscall"
- 	"time"
- 
-+	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
+@@ -29,6 +31,7 @@ import (
  	"github.com/juicedata/juicefs/pkg/chunk"
  	"github.com/juicedata/juicefs/pkg/meta"
  	"github.com/juicedata/juicefs/pkg/utils"
++	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
+ )
+ 
+ /*
 @@ -96,6 +99,8 @@ type sliceReader struct {
  	file       *fileReader
  	block      *frange
@@ -427,11 +579,14 @@ index 50b3030d..a5c01ed3 100644
  	start := time.Now()
  	// Recheck all requests after any wait: a ready slice may be refreshed while the lock is released.
  	for waited := true; waited; {
-@@ -609,7 +669,17 @@ func (f *fileReader) waitForIO(ctx meta.Context, reqs []*req, buf []byte) (int,
+@@ -609,7 +669,20 @@ func (f *fileReader) waitForIO(ctx meta.Context, reqs []*req, buf []byte) (int,
  			s := req.s
  			for s.state != READY && uint64(s.currentPos) < s.block.len {
  				waited = true
 -				if s.cond.WaitWithTimeout(time.Second) {
++				if f.r.revoked() {
++					return 0, syscall.EACCES
++				}
 +				if s.readErr != 0 {
 +					return 0, s.readErr
 +				}
@@ -446,11 +601,14 @@ index 50b3030d..a5c01ed3 100644
  					if ctx.Canceled() {
  						logger.Warnf("read %d interrupted after %s", f.inode, time.Since(start))
  						return 0, syscall.EINTR
-@@ -622,6 +692,11 @@ func (f *fileReader) waitForIO(ctx meta.Context, reqs []*req, buf []byte) (int,
+@@ -622,6 +695,14 @@ func (f *fileReader) waitForIO(ctx meta.Context, reqs []*req, buf []byte) (int,
  		}
  	}
  
 +	if !deadline.IsZero() {
++		if f.r.revoked() {
++			return 0, syscall.EACCES
++		}
 +		if eno := readInterrupted(ctx, deadline); eno != 0 {
 +			return 0, eno
 +		}
@@ -458,9 +616,14 @@ index 50b3030d..a5c01ed3 100644
  	var n int
  	for _, req := range reqs {
  		s := req.s
-@@ -640,10 +715,54 @@ func (f *fileReader) waitForIO(ctx meta.Context, reqs []*req, buf []byte) (int,
+@@ -639,11 +720,66 @@ func (f *fileReader) waitForIO(ctx meta.Context, reqs []*req, buf []byte) (int,
+ 	return n, 0
  }
  
++func (r *dataReader) revoked() bool {
++	return r.remoteRevoked != nil && r.remoteRevoked()
++}
++
  func (f *fileReader) Read(ctx meta.Context, offset uint64, buf []byte) (int, syscall.Errno) {
 +	if f.r.remote == nil {
 +		return f.read(ctx, offset, buf, time.Time{})
@@ -471,10 +634,17 @@ index 50b3030d..a5c01ed3 100644
 +	}
 +	// Re-resolving a changed range must not renew the request timeout.
 +	for {
++		if f.r.revoked() {
++			return 0, syscall.EACCES
++		}
 +		if eno := readInterrupted(ctx, deadline); eno != 0 {
 +			return 0, eno
 +		}
 +		n, err := f.read(ctx, offset, buf, deadline)
++		// A reload can race the page copy, including a fully cached read.
++		if f.r.revoked() {
++			return 0, syscall.EACCES
++		}
 +		if err != syscall.EAGAIN {
 +			return n, err
 +		}
@@ -516,11 +686,14 @@ index 50b3030d..a5c01ed3 100644
  		}
  	}
  	f.Lock()
-@@ -651,6 +770,11 @@ func (f *fileReader) Read(ctx meta.Context, offset uint64, buf []byte) (int, sys
+@@ -651,6 +787,14 @@ func (f *fileReader) Read(ctx meta.Context, offset uint64, buf []byte) (int, sys
  	f.acquire()
  	defer f.release()
  
 +	if !deadline.IsZero() {
++		if f.r.revoked() {
++			return 0, syscall.EACCES
++		}
 +		if eno := readInterrupted(ctx, deadline); eno != 0 {
 +			return 0, eno
 +		}
@@ -528,7 +701,7 @@ index 50b3030d..a5c01ed3 100644
  	if f.shouldStop() {
  		return 0, f.err
  	}
-@@ -671,21 +795,21 @@ func (f *fileReader) Read(ctx meta.Context, offset uint64, buf []byte) (int, sys
+@@ -671,21 +815,21 @@ func (f *fileReader) Read(ctx meta.Context, offset uint64, buf []byte) (int, sys
  		if f.length < lastBS {
  			lastblock = frange{0, f.length}
  		}
@@ -555,32 +728,37 @@ index 50b3030d..a5c01ed3 100644
  }
  
  func (f *fileReader) visit(fn func(s *sliceReader) bool) {
-@@ -709,7 +833,11 @@ func (f *fileReader) Close(ctx meta.Context) {
+@@ -709,7 +853,12 @@ func (f *fileReader) Close(ctx meta.Context) {
  	f.Unlock()
  }
  
 +type remoteReadFunc func(context.Context, cg.SliceMapping, uint32, []byte) (int, error)
 +
  type dataReader struct {
++	remoteRevoked func() bool
 +	remote        remoteReadFunc
 +	remoteTimeout time.Duration
  	sync.Mutex
  	m              meta.Meta
  	store          chunk.ChunkStore
-@@ -729,6 +857,8 @@ func NewDataReader(conf *Config, m meta.Meta, store chunk.ChunkStore) DataReader
+@@ -729,6 +878,9 @@ func NewDataReader(conf *Config, m meta.Meta, store chunk.ChunkStore) DataReader
  	}
  	readAheadMax := min(conf.Chunk.Readahead, readAheadTotal)
  	r := &dataReader{
++		remoteRevoked:  conf.RemoteRevoked,
 +		remote:         conf.RemoteRead,
 +		remoteTimeout:  conf.RemoteReadTimeout,
  		m:              m,
  		store:          store,
  		files:          make(map[Ino]*fileReader),
-@@ -837,6 +967,19 @@ func (r *dataReader) readSlice(ctx context.Context, s *meta.Slice, page *chunk.P
+@@ -837,6 +989,22 @@ func (r *dataReader) readSlice(ctx context.Context, s *meta.Slice, page *chunk.P
  		return nil
  	}
  
 +	if r.remote != nil {
++		if r.revoked() {
++			return cg.Denied
++		}
 +		if readExpired(ctx) {
 +			if err := ctx.Err(); err != nil {
 +				return err
@@ -596,7 +774,7 @@ index 50b3030d..a5c01ed3 100644
  	reader := r.store.NewReader(s.Id, int(s.Size))
  	for read < len(buf) {
  		p := page.Slice(read, len(buf)-read)
-@@ -853,7 +996,7 @@ func (r *dataReader) readSlice(ctx context.Context, s *meta.Slice, page *chunk.P
+@@ -853,7 +1021,7 @@ func (r *dataReader) readSlice(ctx context.Context, s *meta.Slice, page *chunk.P
  	return nil
  }
  
@@ -605,7 +783,7 @@ index 50b3030d..a5c01ed3 100644
  	if len(slices) > 16 {
  		return r.readManySlices(ctx, page, slices, offset)
  	}
-@@ -883,18 +1026,18 @@ func (r *dataReader) Read(ctx context.Context, page *chunk.Page, slices []meta.S
+@@ -883,18 +1051,18 @@ func (r *dataReader) Read(ctx context.Context, page *chunk.Page, slices []meta.S
  	var err error
  	// wait for all goroutine to return, otherwise they may access invalid memory
  	for waits > 0 {
@@ -628,7 +806,7 @@ index 50b3030d..a5c01ed3 100644
  	read := 0
  	var pos uint32
  	var err error
-@@ -935,17 +1078,17 @@ SLICES:
+@@ -935,17 +1103,17 @@ SLICES:
  	}
  	// wait for all jobs done, otherwise they may access invalid memory
  	for waits > 0 {
@@ -649,23 +827,355 @@ index 50b3030d..a5c01ed3 100644
 -	return read
 +	return read, nil
  }
+diff --git a/pkg/vfs/reader_test.go b/pkg/vfs/reader_test.go
+index 3233fb3..c84b13b 100644
+--- a/pkg/vfs/reader_test.go
++++ b/pkg/vfs/reader_test.go
+@@ -31,6 +31,7 @@ import (
+ 	"github.com/juicedata/juicefs/pkg/object"
+ 	"github.com/juicedata/juicefs/pkg/utils"
+ 	"github.com/stretchr/testify/require"
++	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
+ )
+ 
+ const readerRefreshSize = 64 << 10
+@@ -226,7 +227,7 @@ func newReaderTestFile(t *testing.T, m *readerTestMeta, store chunk.ChunkStore,
+ func startReaderTestSlice(f *fileReader, off uint64) *sliceReader {
+ 	f.Lock()
+ 	defer f.Unlock()
+-	return f.newSlice(&frange{off, readerTestSize})
++	return f.newSlice(&frange{off, readerTestSize}, time.Time{})
+ }
+ 
+ func awaitReaderTestSlice(t *testing.T, f *fileReader, s *sliceReader) {
+@@ -308,7 +309,7 @@ func TestReaderReadyInvalidationWaitsForRefresh(t *testing.T) {
+ 	var err syscall.Errno
+ 	go func() {
+ 		f.Lock()
+-		n, err = f.waitForIO(meta.Background(), []*req{{frange{0, readerTestSize}, s}}, buf)
++		n, err = f.waitForIO(meta.Background(), []*req{{frange{0, readerTestSize}, s}}, buf, time.Time{})
+ 		f.Unlock()
+ 		close(done)
+ 	}()
+@@ -363,7 +364,7 @@ func TestReaderWaitForIORechecksRefreshedSlice(t *testing.T) {
+ 	go func() {
+ 		f.Lock()
+ 		close(started)
+-		n, err = f.waitForIO(meta.Background(), []*req{{frange{0, readerTestSize}, s1}, {frange{0, readerTestSize}, s2}}, buf)
++		n, err = f.waitForIO(meta.Background(), []*req{{frange{0, readerTestSize}, s1}, {frange{0, readerTestSize}, s2}}, buf, time.Time{})
+ 		f.Unlock()
+ 		close(done)
+ 	}()
+@@ -384,3 +385,291 @@ func TestReaderWaitForIORechecksRefreshedSlice(t *testing.T) {
+ 	require.Equal(t, 2*readerTestSize, n)
+ 	require.Equal(t, append(bytes.Repeat([]byte{'b'}, readerTestSize), bytes.Repeat([]byte{'c'}, readerTestSize)...), buf)
+ }
++
++func TestCacheGroupSliceRead(t *testing.T) {
++	ctx := context.Background()
++	s := meta.Slice{Id: 8, Size: 12, Off: 4, Len: 6}
++	p := chunk.NewPage(make([]byte, 2))
++	defer p.Release()
++	r := &dataReader{remote: func(_ context.Context, m cg.SliceMapping, off uint32, b []byte) (int, error) {
++		require.Equal(t, cg.SliceMapping{ID: 8, Size: 12, Offset: 4, Length: 6}, m)
++		require.Equal(t, uint32(2), off)
++		return copy(b, "XY"), nil
++	}}
++	require.NoError(t, r.readSlice(ctx, &s, p, 2))
++	require.Equal(t, "XY", string(p.Data))
++	r.remote = func(context.Context, cg.SliceMapping, uint32, []byte) (int, error) { return 1, nil }
++	require.ErrorIs(t, r.readSlice(ctx, &s, p, 2), io.ErrUnexpectedEOF)
++	r.remote = func(context.Context, cg.SliceMapping, uint32, []byte) (int, error) { return 0, cg.Denied }
++	require.ErrorIs(t, r.readSlice(ctx, &s, p, 2), cg.Denied)
++	require.NoError(t, r.readSlice(ctx, &meta.Slice{Len: 2}, p, 0))
++	require.Equal(t, []byte{0, 0}, p.Data)
++}
++
++func TestCacheGroupReadFailure(t *testing.T) {
++	for _, tc := range []struct {
++		name  string
++		cause error
++		want  syscall.Errno
++	}{
++		{"denied", cg.Denied, syscall.EACCES}, {"short", nil, syscall.EIO}, {"timeout", context.DeadlineExceeded, syscall.EIO}, {"cancel", context.Canceled, syscall.EINTR},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var calls atomic.Int32
++			f, _ := newReaderTestFile(t, &readerTestMeta{read: func() ([]meta.Slice, syscall.Errno) { return readerTestSlices(), 0 }}, nil, readerTestSize)
++			f.r.remoteTimeout = time.Second
++			f.r.remote = func(_ context.Context, _ cg.SliceMapping, _ uint32, dst []byte) (int, error) {
++				if calls.Add(1) == 1 {
++					dst[0] = 'x'
++					return 1, tc.cause
++				}
++				return copy(dst, "ok"), nil
++			}
++			buf := []byte("--")
++			n, err := f.Read(meta.Background(), 0, buf)
++			require.Equal(t, tc.want, err)
++			require.Zero(t, n)
++			require.Equal(t, "--", string(buf))
++			require.Equal(t, int32(1), calls.Load())
++			n, err = f.Read(meta.Background(), 0, buf)
++			require.Zero(t, err)
++			require.Equal(t, 2, n)
++			require.Equal(t, "ok", string(buf))
++		})
++	}
++}
++
++func TestCacheGroupReadDeadline(t *testing.T) {
++	for _, count := range []int{1, 32} {
++		slices := make([]meta.Slice, count)
++		for i := range slices {
++			slices[i] = meta.Slice{Id: uint64(i + 1), Size: 1, Len: 1}
++		}
++		f, closeFile := newReaderTestFile(t, &readerTestMeta{read: func() ([]meta.Slice, syscall.Errno) { return slices, 0 }}, nil, uint64(count))
++		ctx := meta.WrapWithTimeout(meta.Background(), 150*time.Millisecond)
++		deadline, _ := ctx.Deadline()
++		var calls atomic.Int32
++		f.r.remoteTimeout = time.Second
++		f.r.remote = func(c context.Context, _ cg.SliceMapping, _ uint32, dst []byte) (int, error) {
++			calls.Add(1)
++			d, ok := c.Deadline()
++			if !ok || !d.Equal(deadline) {
++				t.Errorf("deadline %v, want %v", d, deadline)
++				return 0, cg.Denied
++			}
++			<-c.Done()
++			return 0, c.Err()
++		}
++		start := time.Now()
++		n, err := f.Read(ctx, 0, make([]byte, count))
++		ctx.Cancel()
++		closeFile()
++		require.Zero(t, n)
++		require.Equal(t, syscall.EIO, err)
++		require.Less(t, time.Since(start), 700*time.Millisecond)
++		require.Positive(t, calls.Load())
++		require.LessOrEqual(t, calls.Load(), int32(min(16, count)))
++	}
++}
++
++func TestCacheGroupSharedWaiters(t *testing.T) {
++	f, _ := newReaderTestFile(t, &readerTestMeta{read: func() ([]meta.Slice, syscall.Errno) { return readerTestSlices(), 0 }}, nil, readerTestSize)
++	gate := newReaderTestGate(t)
++	var calls atomic.Int32
++	f.r.remoteTimeout = 3 * time.Second
++	f.r.remote = func(c context.Context, _ cg.SliceMapping, _ uint32, dst []byte) (int, error) {
++		if calls.Add(1) == 1 {
++			gate.block()
++		}
++		if c.Err() != nil {
++			return 0, c.Err()
++		}
++		return copy(dst, "ok"), nil
++	}
++	read := func(ctx meta.Context) <-chan syscall.Errno {
++		out := make(chan syscall.Errno, 1)
++		go func() {
++			buf := make([]byte, 2)
++			n, err := f.Read(ctx, 0, buf)
++			if err == 0 && (n != 2 || string(buf) != "ok") {
++				t.Errorf("bad read: %d %q", n, buf)
++			}
++			out <- err
++		}()
++		return out
++	}
++	ctx := meta.Background()
++	first := read(ctx)
++	awaitReaderTest(t, gate.entered)
++	second := read(meta.Background())
++	require.Eventually(t, func() bool {
++		f.Lock()
++		defer f.Unlock()
++		return f.slices != nil && f.slices.refs == 2
++	}, time.Second, time.Millisecond)
++	ctx.Cancel()
++	require.Equal(t, syscall.EINTR, <-first)
++	gate.open()
++	require.Zero(t, <-second)
++	require.Equal(t, int32(1), calls.Load())
++}
++
++func TestCacheGroupPrefetchFailure(t *testing.T) {
++	var calls atomic.Int32
++	f, _ := newReaderTestFile(t, &readerTestMeta{read: func() ([]meta.Slice, syscall.Errno) { return readerTestSlices(), 0 }}, nil, readerTestSize)
++	f.r.remoteTimeout = time.Second
++	f.r.remote = func(_ context.Context, _ cg.SliceMapping, _ uint32, dst []byte) (int, error) {
++		if calls.Add(1) == 1 {
++			return 0, cg.Denied
++		}
++		return copy(dst, "ok"), nil
++	}
++	startReaderTestSlice(f, 0)
++	require.Eventually(t, func() bool { f.Lock(); defer f.Unlock(); return f.slices == nil }, time.Second, time.Millisecond)
++	buf := make([]byte, 2)
++	_, err := f.Read(meta.Background(), 0, buf)
++	require.Zero(t, err)
++	require.Equal(t, "ok", string(buf))
++	require.Equal(t, int32(2), calls.Load())
++}
++
++func TestCacheGroupReadIgnoresLateResult(t *testing.T) {
++	f, _ := newReaderTestFile(t, &readerTestMeta{read: func() ([]meta.Slice, syscall.Errno) { return readerTestSlices(), 0 }}, nil, readerTestSize)
++	gate := newReaderTestGate(t)
++	var calls atomic.Int32
++	f.r.remoteTimeout = 150 * time.Millisecond
++	f.r.remote = func(_ context.Context, _ cg.SliceMapping, _ uint32, dst []byte) (int, error) {
++		if calls.Add(1) == 1 {
++			gate.block()
++			return copy(dst, "xx"), nil
++		}
++		return copy(dst, "ok"), nil
++	}
++	buf := []byte("--")
++	done := make(chan syscall.Errno, 1)
++	go func() { _, err := f.Read(meta.Background(), 0, buf); done <- err }()
++	awaitReaderTest(t, gate.entered)
++	select {
++	case err := <-done:
++		require.Equal(t, syscall.EIO, err)
++	case <-time.After(time.Second):
++		t.Fatal("waited for stalled source")
++	}
++	require.Equal(t, "--", string(buf))
++	_, err := f.Read(meta.Background(), 0, buf)
++	require.Zero(t, err)
++	gate.open()
++	require.Eventually(t, func() bool { f.Lock(); defer f.Unlock(); return f.slices != nil && f.slices.next == nil }, time.Second, time.Millisecond)
++	require.Equal(t, "ok", string(buf))
++}
++
++func TestCacheGroupMetadataBudget(t *testing.T) {
++	var calls atomic.Int32
++	f, _ := newReaderTestFile(t, &readerTestMeta{read: func() ([]meta.Slice, syscall.Errno) {
++		if calls.Add(1) <= 2 {
++			return nil, syscall.EIO
++		}
++		return readerTestSlices(), 0
++	}}, nil, readerTestSize)
++	f.r.remoteTimeout = 150 * time.Millisecond
++	f.r.remote = func(_ context.Context, _ cg.SliceMapping, _ uint32, dst []byte) (int, error) {
++		return copy(dst, "ok"), nil
++	}
++	buf := make([]byte, 2)
++	_, err := f.Read(meta.Background(), 0, buf)
++	require.Equal(t, syscall.EIO, err)
++	require.Equal(t, int32(2), calls.Load())
++	_, err = f.Read(meta.Background(), 0, buf)
++	require.Zero(t, err)
++	require.Equal(t, "ok", string(buf))
++}
++
++func TestCacheGroupReadTruncate(t *testing.T) {
++	f, _ := newReaderTestFile(t, &readerTestMeta{read: func() ([]meta.Slice, syscall.Errno) { return readerTestSlices(), 0 }}, nil, readerTestSize)
++	gate := newReaderTestGate(t)
++	f.r.remoteTimeout = 2 * time.Second
++	var calls atomic.Int32
++	var initial time.Time
++	f.r.remote = func(c context.Context, _ cg.SliceMapping, _ uint32, dst []byte) (int, error) {
++		d, _ := c.Deadline()
++		if calls.Add(1) == 1 {
++			initial = d
++			gate.block()
++			return copy(dst, "xx"), nil
++		}
++		if d.IsZero() || !initial.Equal(d) {
++			t.Errorf("refresh reset deadline %v to %v", initial, d)
++		}
++		return copy(dst, "y"), nil
++	}
++	buf := []byte("--")
++	done := make(chan struct{})
++	var n int
++	var err syscall.Errno
++	go func() { n, err = f.Read(meta.Background(), 0, buf); close(done) }()
++	awaitReaderTest(t, gate.entered)
++	f.r.Truncate(f.inode, 1)
++	gate.open()
++	awaitReaderTest(t, done)
++	require.Zero(t, err)
++	require.Equal(t, 1, n)
++	require.Equal(t, "y-", string(buf))
++	require.Equal(t, int32(2), calls.Load())
++}
++
++func TestCacheGroupRevokedPages(t *testing.T) {
++	for _, inFlight := range []bool{false, true} {
++		name := "ready"
++		if inFlight {
++			name = "in-flight"
++		}
++		t.Run(name, func(t *testing.T) {
++			f, _ := newReaderTestFile(t, &readerTestMeta{read: func() ([]meta.Slice, syscall.Errno) {
++				return readerTestSlices(), 0
++			}}, nil, readerTestSize)
++			var revoked atomic.Bool
++			var calls atomic.Int32
++			gate := newReaderTestGate(t)
++			f.r.remoteRevoked = revoked.Load
++			f.r.remoteTimeout = 3 * time.Second
++			f.r.remote = func(_ context.Context, _ cg.SliceMapping, _ uint32, dst []byte) (int, error) {
++				if calls.Add(1) == 1 && inFlight {
++					gate.block()
++				}
++				return copy(dst, "ok"), nil
++			}
++			buf := []byte("--")
++			if inFlight {
++				done := make(chan struct{})
++				var n int
++				var err syscall.Errno
++				go func() {
++					defer close(done)
++					n, err = f.Read(meta.Background(), 0, buf)
++				}()
++				awaitReaderTest(t, gate.entered)
++				revoked.Store(true)
++				gate.open()
++				awaitReaderTest(t, done)
++				require.Zero(t, n)
++				require.Equal(t, syscall.EACCES, err)
++				require.Equal(t, "--", string(buf))
++			} else {
++				for range 2 {
++					n, err := f.Read(meta.Background(), 0, buf)
++					require.Zero(t, err)
++					require.Equal(t, 2, n)
++					require.Equal(t, "ok", string(buf))
++				}
++				require.Equal(t, int32(1), calls.Load())
++				revoked.Store(true)
++			}
++			for _, off := range []uint64{0, 64} {
++				n, err := f.Read(meta.Background(), off, buf)
++				require.Zero(t, n)
++				require.Equal(t, syscall.EACCES, err)
++			}
++			require.Equal(t, int32(1), calls.Load())
++		})
++	}
++}
 diff --git a/pkg/vfs/vfs.go b/pkg/vfs/vfs.go
-index a750895d..d387136d 100644
+index a750895..0ccfa52 100644
 --- a/pkg/vfs/vfs.go
 +++ b/pkg/vfs/vfs.go
-@@ -122,7 +122,10 @@ type SecurityConfig struct {
+@@ -122,7 +122,11 @@ type SecurityConfig struct {
  }
  
  type Config struct {
 -	Meta *meta.Config
 +	CacheGroupEnabled bool           `json:",omitempty"`
++	RemoteRevoked     func() bool    `json:"-"`
 +	RemoteRead        remoteReadFunc `json:"-"`
 +	RemoteReadTimeout time.Duration  `json:"-"`
 +	Meta              *meta.Config
  	// Format is the startup snapshot; Meta.GetFormat returns the current one
  	Format               meta.Format
  	Chunk                *chunk.Config
-@@ -1413,7 +1416,7 @@ func InitMetrics(registerer prometheus.Registerer) {
+@@ -1413,7 +1417,7 @@ func InitMetrics(registerer prometheus.Registerer) {
  	}
  	registerer.MustRegister(readSizeHistogram)
  	registerer.MustRegister(writtenSizeHistogram)
