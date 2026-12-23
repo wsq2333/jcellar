@@ -292,6 +292,12 @@ func measure(ctx context.Context, read readFunc, entries []sliceEntry, o options
 	start := time.Now()
 	for worker := range workers {
 		wg.Go(func() {
+			var ops int
+			var nbytes int64
+			defer func() {
+				counts[worker].ops = ops
+				counts[worker].bytes = nbytes
+			}()
 			buf := make([]byte, o.reqSize)
 			for i := range jobs {
 				if ctx.Err() != nil {
@@ -304,8 +310,8 @@ func measure(ctx context.Context, read readFunc, entries []sliceEntry, o options
 					return
 				}
 				samples[i] = time.Since(before)
-				counts[worker].ops++
-				counts[worker].bytes += int64(t.size)
+				ops++
+				nbytes += int64(t.size)
 			}
 		})
 	}

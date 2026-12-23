@@ -31,7 +31,7 @@ while [ "$#" -gt 0 ]; do
     [ -n "$dev" ] && [ "$dev" = "$expected" ] && [ "$dev" != "$root" ] || fail "unexpected or root device for $dir"
     case "$seen" in *" $dev "*) fail "duplicate device $dev" ;; esac
     seen="$seen$dev "
-    [ -r "$dir" ] && [ -w "$dir" ] && [ -x "$dir" ] || fail "directory inaccessible: $dir"
+    [ -r "$dir" ] && [ -w "$dir" ] && [ -x "$dir" ] || fail "directory inaccessible (verify mode/owner, e.g. 65532:65532; hostPath ignores fsGroup): $dir"
     opts=$(findmnt -rn -T "$dir" -o OPTIONS) || fail "cannot inspect $dir"
     case ",$opts," in *,rw,*) ;; *) fail "read-only mount: $dir" ;; esac
 done

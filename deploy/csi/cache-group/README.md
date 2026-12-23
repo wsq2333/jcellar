@@ -17,7 +17,9 @@ any directories. Never derive expected IDs from unchecked cache paths.
 Refresh the device list after a host change or device renumbering.
 
 Only on verified disks, provision dedicated directories owned by 65532:65532
-with mode 0700. Do not change ownership recursively. On the host, as that
+with mode 0700. Do not change ownership recursively. Kubernetes `fsGroup` does
+not apply to `hostPath` volumes, so pre-existing directories with another owner
+will fail startup with `directory inaccessible`. On the host, as that
 user, check all paths before rollout:
 
 ```bash
