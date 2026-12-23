@@ -1,0 +1,27 @@
+# Example static ReadOnlyMany PV consuming the jcellar fs_cache pool.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: ${PV_NAME}
+spec:
+  capacity:
+    storage: 100Ti
+  volumeMode: Filesystem
+  accessModes: [ReadOnlyMany]
+  persistentVolumeReclaimPolicy: Retain
+  mountOptions:
+    - ro
+    - cache-group-config=/run/group/config.json
+    - cache-size=0
+    - no-bgjob
+    - no-usage-report
+    - backup-meta=0
+  csi:
+    driver: csi.juicefs.com
+    volumeHandle: ${PV_NAME}
+    readOnly: true
+    nodePublishSecretRef:
+      name: ${VOLUME_SECRET}
+      namespace: ${NAMESPACE}
+    volumeAttributes:
+      subPath: "${SUBPATH}"
