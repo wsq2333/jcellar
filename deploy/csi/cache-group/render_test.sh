@@ -8,7 +8,7 @@ export PV_NAME=smoke-volume VOLUME_SECRET=volume SUBPATH=/
 export JCELLAR_IMAGE=example.invalid/test/cache:local
 export NODE_NAME=cache-a NODE_ID=a NODE_SECRET=node-config CACHE_NODE_HOSTNAME=node-a
 for i in 1 2 3 4; do
-    export "NVME_DEV_$i=259:$i" "NVME_HOST_DIR_$i=/mnt/cache$i/fs"
+    export "NVME_HOST_DIR_$i=/mnt/cache$i/fs"
 done
 
 driver=$(./render.sh driver "${1:?absolute path to chart}")
@@ -28,7 +28,8 @@ pool=$(./render.sh pool)
 [[ $(grep -c 'fsGroup: 65532' <<<"$pool") == 2 ]]
 [[ $(grep -c 'type: Directory}' <<<"$pool") == 4 ]]
 grep -Fq '/usr/local/bin/check-disks' <<<"$pool"
-if (unset NVME_DEV_1; ./render.sh pool >/dev/null 2>&1); then
-    echo "missing device accepted" >&2
+grep -Fq -- '--start-auto' <<<"$pool"
+if (unset NVME_HOST_DIR_1; ./render.sh pool >/dev/null 2>&1); then
+    echo "missing directory accepted" >&2
     exit 1
 fi

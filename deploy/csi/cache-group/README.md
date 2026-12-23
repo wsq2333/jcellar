@@ -9,12 +9,12 @@ below run from this directory. Rendering requires GNU envsubst and Helm 3.
 
 Set NAMESPACE, PULL_SECRET, JCELLAR_IMAGE, NODE_NAME, NODE_ID, NODE_SECRET
 and CACHE_NODE_HOSTNAME for each node. Export NVME_HOST_DIR_1 through
-NVME_HOST_DIR_4 and the corresponding NVME_DEV_1 through NVME_DEV_4.
-Device IDs are the expected Linux MAJ:MIN values on **that host**.
-Compare each parent mount's `findmnt -T <parent> -o TARGET,SOURCE,MAJ:MIN`
-with the provisioned NVMe device and with `findmnt -T /` before creating
-any directories. Never derive expected IDs from unchecked cache paths.
-Refresh the device list after a host change or device renumbering.
+NVME_HOST_DIR_4. The pool template defaults to `--start-auto`, which verifies
+that each path is absolute, canonical, rw, accessible by `65532:65532`, not on
+the root filesystem, and on a distinct underlying device without pinning
+MAJ:MIN IDs. If you want strict device pinning after a host check, use
+`--host`/`--check`/`--start` with `MAJ:MIN DIRECTORY` pairs from
+`findmnt -T <parent> -o TARGET,SOURCE,MAJ:MIN`.
 
 Only on verified disks, provision dedicated directories owned by 65532:65532
 with mode 0700. Do not change ownership recursively. Kubernetes `fsGroup` does
@@ -23,9 +23,8 @@ will fail startup with `directory inaccessible`. On the host, as that
 user, check all paths before rollout:
 
 ```bash
-./check-disks.sh --host "$NVME_DEV_1" "$NVME_HOST_DIR_1" \
-  "$NVME_DEV_2" "$NVME_HOST_DIR_2" "$NVME_DEV_3" "$NVME_HOST_DIR_3" \
-  "$NVME_DEV_4" "$NVME_HOST_DIR_4"
+./check-disks.sh --host-auto "$NVME_HOST_DIR_1" "$NVME_HOST_DIR_2" \
+  "$NVME_HOST_DIR_3" "$NVME_HOST_DIR_4"
 ./render.sh pool > "/tmp/$NODE_NAME.yaml"
 ```
 

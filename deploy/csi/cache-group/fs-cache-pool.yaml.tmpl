@@ -89,15 +89,11 @@ spec:
           image: ${JCELLAR_IMAGE}
           command: [/usr/local/bin/check-disks]
           args:
-            - --start
+            - --start-auto
             - /run/group/config.json
-            - "${NVME_DEV_1}"
             - "${NVME_HOST_DIR_1}"
-            - "${NVME_DEV_2}"
             - "${NVME_HOST_DIR_2}"
-            - "${NVME_DEV_3}"
             - "${NVME_HOST_DIR_3}"
-            - "${NVME_DEV_4}"
             - "${NVME_HOST_DIR_4}"
           securityContext:
             readOnlyRootFilesystem: true
