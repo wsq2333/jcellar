@@ -15,7 +15,7 @@
  */
 
 // Command jcellar-bench exercises runtime.StartMountWithMetrics directly so
-// NVMe, mTLS RPC, and cold-read amplification can be measured without FUSE.
+// reader throughput and byte integrity can be evaluated without FUSE.
 package main
 
 import (
@@ -23,14 +23,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -75,15 +77,20 @@ func loadManifest(path string) ([]sliceEntry, error) {
 }
 
 type resultSummary struct {
-	TotalBytes  int64              `json:"total_bytes"`
-	Ops         int                `json:"ops"`
-	DurationSec float64            `json:"duration_sec"`
-	ThroughputM float64            `json:"throughput_mib_s"`
-	P50Ms       float64            `json:"p50_ms"`
-	P95Ms       float64            `json:"p95_ms"`
-	P99Ms       float64            `json:"p99_ms"`
-	VerifyOK    bool               `json:"verify_ok"`
-	Metrics     map[string]float64 `json:"metrics"`
+	TotalBytes      int64              `json:"total_bytes"`
+	Ops             int                `json:"ops"`
+	DurationSec     float64            `json:"duration_sec"`
+	VerifyOK        *bool              `json:"verify_ok"`
+	VerifiedEntries int                `json:"verified_entries"`
+	Metrics         map[string]float64 `json:"metrics"`
+	*timings
+}
+
+type timings struct {
+	ThroughputM float64 `json:"throughput_mib_s"`
+	P50Ms       float64 `json:"p50_ms"`
+	P95Ms       float64 `json:"p95_ms"`
+	P99Ms       float64 `json:"p99_ms"`
 }
 
 func percentileMs(samples []time.Duration, pct float64) float64 {
@@ -124,160 +131,268 @@ func collectMetrics(reg *prometheus.Registry) map[string]float64 {
 	return m
 }
 
-func main() {
-	var (
-		cfgPath     = flag.String("config", "", "path to mount config JSON")
-		fmtPath     = flag.String("format", "", "path to JuiceFS format JSON")
-		manifest    = flag.String("manifest", "", "JSON array of {id,size,length,sha256?}")
-		reqSize     = flag.Int("req-size", 1<<20, "read size in bytes")
-		concurrency = flag.Int("concurrency", 4, "concurrent reader workers")
-		rounds      = flag.Int("rounds", 1, "number of full passes over manifest")
-		mode        = flag.String("mode", "seq", "access pattern: seq or rand")
-		verify      = flag.Bool("verify", false, "verify SHA-256 when provided in manifest (seq mode only)")
-	)
-	flag.Parse()
+type options struct {
+	config, format, manifest     string
+	mode                         string
+	reqSize, concurrency, rounds int
+	verify                       bool
+}
 
-	if *cfgPath == "" || *fmtPath == "" || *manifest == "" || *reqSize <= 0 || *concurrency < 1 || *rounds < 1 {
-		fmt.Fprintln(os.Stderr, "usage: jcellar-bench -config <mount.json> -format <format.json> -manifest <slices.json> [options]")
-		os.Exit(2)
+func parseOptions(args []string) (options, error) {
+	var o options
+	fs := flag.NewFlagSet("jcellar-bench", flag.ContinueOnError)
+	fs.StringVar(&o.config, "config", "", "mount config JSON")
+	fs.StringVar(&o.format, "format", "", "JuiceFS format JSON")
+	fs.StringVar(&o.manifest, "manifest", "", "JSON array of {id,size,length,sha256?}")
+	fs.IntVar(&o.reqSize, "req-size", 1<<20, "read size in bytes")
+	fs.IntVar(&o.concurrency, "concurrency", 4, "reader workers (1 in verification mode)")
+	fs.IntVar(&o.rounds, "rounds", 1, "full passes over manifest")
+	fs.StringVar(&o.mode, "mode", "seq", "access pattern: seq or rand")
+	fs.BoolVar(&o.verify, "verify", false, "verify every SHA-256 in a separate single-worker sequential pass")
+	if err := fs.Parse(args); err != nil {
+		return o, err
 	}
-	if *mode != "seq" && *mode != "rand" {
-		fmt.Fprintf(os.Stderr, "invalid -mode %q (want seq or rand)\n", *mode)
-		os.Exit(2)
+	if o.config == "" || o.format == "" || o.manifest == "" || fs.NArg() != 0 {
+		return o, errors.New("expected -config, -format and -manifest with no positional arguments")
 	}
+	if o.reqSize <= 0 || o.reqSize > meta.ChunkSize || o.rounds < 1 || o.concurrency < 1 {
+		return o, fmt.Errorf("require 1 <= req-size <= %d and positive rounds and concurrency", meta.ChunkSize)
+	}
+	if o.mode != "seq" && o.mode != "rand" {
+		return o, fmt.Errorf("invalid mode %q", o.mode)
+	}
+	if o.verify {
+		explicit := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "concurrency" {
+				explicit = true
+			}
+		})
+		if !explicit {
+			o.concurrency = 1
+		}
+		if o.mode != "seq" || o.rounds != 1 || o.concurrency != 1 {
+			return o, errors.New("-verify requires -mode seq -rounds 1 -concurrency 1")
+		}
+	}
+	return o, nil
+}
 
-	f, err := loadFormat(*fmtPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "load format: %v\n", err)
-		os.Exit(1)
+func validateEntries(entries []sliceEntry, verify bool) error {
+	if len(entries) == 0 {
+		return errors.New("empty manifest")
 	}
-	entries, err := loadManifest(*manifest)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "load manifest: %v\n", err)
-		os.Exit(1)
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	reg := prometheus.NewRegistry()
-	rdr, cleanup, err := cgruntime.StartMountWithMetrics(ctx, *cfgPath, f, reg)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "start mount: %v\n", err)
-		os.Exit(1)
-	}
-	defer cleanup()
-
-	type task struct {
-		entry sliceEntry
-		off   uint32
-		size  int
-	}
-	var tasks []task
-	for range *rounds {
-		for _, e := range entries {
-			for off := uint32(0); off < e.Length; off += uint32(*reqSize) {
-				sz := *reqSize
-				if rem := int(e.Length - off); rem < sz {
-					sz = rem
-				}
-				tasks = append(tasks, task{entry: e, off: off, size: sz})
+	for i, e := range entries {
+		if e.ID == 0 || e.Length == 0 || e.Length > e.Size || e.Size > meta.ChunkSize {
+			return fmt.Errorf("invalid slice at entry %d: id=%d length=%d size=%d", i, e.ID, e.Length, e.Size)
+		}
+		if verify {
+			if len(e.SHA256) != sha256.Size*2 {
+				return fmt.Errorf("entry %d requires a SHA-256 digest", i)
+			}
+			if _, err := hex.DecodeString(e.SHA256); err != nil {
+				return fmt.Errorf("entry %d invalid SHA-256: %w", i, err)
 			}
 		}
 	}
-	if *mode == "rand" {
+	return nil
+}
+
+type readFunc func(context.Context, cg.SliceMapping, uint32, []byte) (int, error)
+
+func (e sliceEntry) mapping() cg.SliceMapping {
+	return cg.SliceMapping{ID: e.ID, Size: e.Size, Length: e.Length}
+}
+
+func readFull(ctx context.Context, read readFunc, m cg.SliceMapping, off uint32, dst []byte) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	n, err := read(ctx, m, off, dst)
+	if err == nil && n != len(dst) {
+		err = io.ErrUnexpectedEOF
+	}
+	if err != nil {
+		return fmt.Errorf("slice %d off %d: got %d/%d: %w", m.ID, off, n, len(dst), err)
+	}
+	return context.Cause(ctx)
+}
+
+// Verification does not build a task list or warm the timed run.
+func verifyEntries(ctx context.Context, read readFunc, entries []sliceEntry, reqSize int) (resultSummary, error) {
+	var out resultSummary
+	buf := make([]byte, reqSize)
+	start := time.Now()
+	for _, e := range entries {
+		h := sha256.New()
+		for off := uint32(0); off < e.Length; {
+			size := min(uint32(reqSize), e.Length-off)
+			if err := readFull(ctx, read, e.mapping(), off, buf[:size]); err != nil {
+				return resultSummary{}, err
+			}
+			_, _ = h.Write(buf[:size])
+			out.TotalBytes += int64(size)
+			out.Ops++
+			off += size
+		}
+		if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), e.SHA256) {
+			return resultSummary{}, fmt.Errorf("SHA-256 mismatch on slice %d", e.ID)
+		}
+		out.VerifiedEntries++
+	}
+	if err := context.Cause(ctx); err != nil {
+		return resultSummary{}, err
+	}
+	if out.Ops == 0 || out.VerifiedEntries != len(entries) {
+		return resultSummary{}, errors.New("incomplete verification")
+	}
+	ok := true
+	out.VerifyOK = &ok
+	out.DurationSec = time.Since(start).Seconds()
+	return out, nil
+}
+
+type task struct {
+	mapping   cg.SliceMapping
+	off, size uint32
+}
+
+func measure(ctx context.Context, read readFunc, entries []sliceEntry, o options) (resultSummary, error) {
+	var tasks []task
+	for range o.rounds {
+		for _, e := range entries {
+			for off := uint32(0); off < e.Length; {
+				if err := ctx.Err(); err != nil {
+					return resultSummary{}, context.Cause(ctx)
+				}
+				size := min(uint32(o.reqSize), e.Length-off)
+				tasks = append(tasks, task{e.mapping(), off, size})
+				off += size
+			}
+		}
+	}
+	if len(tasks) == 0 {
+		return resultSummary{}, errors.New("no reads scheduled")
+	}
+	if o.mode == "rand" {
 		rand.Shuffle(len(tasks), func(i, j int) { tasks[i], tasks[j] = tasks[j], tasks[i] })
 	}
 
-	verifyOK := true
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	workers := min(len(tasks), o.concurrency)
+	jobs := make(chan int, min(len(tasks), workers*4))
+	samples := make([]time.Duration, len(tasks))
+	// Each worker owns its counter and every job owns one sample slot.
+	counts := make([]struct {
+		ops   int
+		bytes int64
+	}, workers)
+	var wg sync.WaitGroup
 	start := time.Now()
-	var totalBytes atomic.Int64
-	latencies := make([]time.Duration, len(tasks))
-	var firstErr atomic.Value
-
-	if *verify && *mode == "seq" {
-		for _, e := range entries {
-			if e.SHA256 == "" {
-				continue
-			}
-			h := sha256.New()
-			mapping := cg.SliceMapping{ID: e.ID, Size: e.Size, Length: e.Length}
-			buf := make([]byte, *reqSize)
-			for off := uint32(0); off < e.Length; off += uint32(*reqSize) {
-				sz := *reqSize
-				if rem := int(e.Length - off); rem < sz {
-					sz = rem
+	for worker := range workers {
+		wg.Go(func() {
+			buf := make([]byte, o.reqSize)
+			for i := range jobs {
+				if ctx.Err() != nil {
+					return
 				}
-				t0 := time.Now()
-				n, rErr := rdr.ReadMapping(ctx, mapping, off, buf[:sz])
-				if rErr != nil || n != sz {
-					fmt.Fprintf(os.Stderr, "read slice %d off %d: n=%d err=%v\n", e.ID, off, n, rErr)
-					os.Exit(1)
+				t := tasks[i]
+				before := time.Now()
+				if err := readFull(ctx, read, t.mapping, t.off, buf[:t.size]); err != nil {
+					cancel(err)
+					return
 				}
-				totalBytes.Add(int64(n))
-				_, _ = h.Write(buf[:n])
-				_ = time.Since(t0)
+				samples[i] = time.Since(before)
+				counts[worker].ops++
+				counts[worker].bytes += int64(t.size)
 			}
-			got := hex.EncodeToString(h.Sum(nil))
-			if got != e.SHA256 {
-				fmt.Fprintf(os.Stderr, "sha256 mismatch slice %d: got=%s want=%s\n", e.ID, got, e.SHA256)
-				verifyOK = false
-			}
-		}
-		if !verifyOK {
-			os.Exit(1)
-		}
-	} else {
-		jobs := make(chan int, min(len(tasks), *concurrency*4))
-		var wg sync.WaitGroup
-		for range min(*concurrency, len(tasks)) {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				buf := make([]byte, *reqSize)
-				for idx := range jobs {
-					tk := tasks[idx]
-					mapping := cg.SliceMapping{ID: tk.entry.ID, Size: tk.entry.Size, Length: tk.entry.Length}
-					t0 := time.Now()
-					n, rErr := rdr.ReadMapping(ctx, mapping, tk.off, buf[:tk.size])
-					latencies[idx] = time.Since(t0)
-					if rErr != nil || n != tk.size {
-						firstErr.CompareAndSwap(nil, fmt.Sprintf("slice %d off %d: n=%d err=%v", tk.entry.ID, tk.off, n, rErr))
-						return
-					}
-					totalBytes.Add(int64(n))
-				}
-			}()
-		}
-		for i := range tasks {
-			if ctx.Err() != nil || firstErr.Load() != nil {
-				break
-			}
-			jobs <- i
-		}
-		close(jobs)
-		wg.Wait()
-		if v := firstErr.Load(); v != nil {
-			fmt.Fprintf(os.Stderr, "bench error: %v\n", v)
-			os.Exit(1)
+		})
+	}
+send:
+	for i := range tasks {
+		select {
+		case jobs <- i:
+		case <-ctx.Done():
+			break send
 		}
 	}
-
+	close(jobs)
+	wg.Wait()
 	elapsed := time.Since(start)
-	slices.Sort(latencies)
-	tb := totalBytes.Load()
-	out := resultSummary{
-		TotalBytes:  tb,
-		Ops:         len(tasks),
-		DurationSec: elapsed.Seconds(),
-		ThroughputM: float64(tb) / (1024 * 1024) / elapsed.Seconds(),
-		P50Ms:       percentileMs(latencies, 0.50),
-		P95Ms:       percentileMs(latencies, 0.95),
-		P99Ms:       percentileMs(latencies, 0.99),
-		VerifyOK:    verifyOK,
-		Metrics:     collectMetrics(reg),
+	if err := context.Cause(ctx); err != nil {
+		return resultSummary{}, err
 	}
-	enc := json.NewEncoder(os.Stdout)
+	var out resultSummary
+	for _, c := range counts {
+		out.Ops += c.ops
+		out.TotalBytes += c.bytes
+	}
+	if out.Ops != len(tasks) || elapsed <= 0 {
+		return resultSummary{}, errors.New("incomplete or unmeasurable run")
+	}
+	slices.Sort(samples)
+	out.DurationSec = elapsed.Seconds()
+	out.timings = &timings{
+		ThroughputM: float64(out.TotalBytes) / (1024 * 1024) / out.DurationSec,
+		P50Ms:       percentileMs(samples, .50),
+		P95Ms:       percentileMs(samples, .95),
+		P99Ms:       percentileMs(samples, .99),
+	}
+	return out, nil
+}
+
+func run(ctx context.Context, o options, w io.Writer) error {
+	entries, err := loadManifest(o.manifest)
+	if err != nil {
+		return err
+	}
+	// Validate the entire manifest before opening a connection or reading data.
+	if err = validateEntries(entries, o.verify); err != nil {
+		return err
+	}
+	f, err := loadFormat(o.format)
+	if err != nil {
+		return err
+	}
+	reg := prometheus.NewRegistry()
+	rdr, cleanup, err := cgruntime.StartMountWithMetrics(ctx, o.config, f, reg)
+	if err != nil {
+		return fmt.Errorf("start mount: %w", err)
+	}
+	defer cleanup()
+	var result resultSummary
+	if o.verify {
+		result, err = verifyEntries(ctx, rdr.ReadMapping, entries, o.reqSize)
+	} else {
+		result, err = measure(ctx, rdr.ReadMapping, entries, o)
+	}
+	if err != nil {
+		return err
+	}
+	result.Metrics = collectMetrics(reg)
+	if err = context.Cause(ctx); err != nil {
+		return err
+	}
+	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
-	_ = enc.Encode(out)
+	return enc.Encode(result)
+}
+
+func main() {
+	o, err := parseOptions(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err = run(ctx, o, os.Stdout)
+	stop()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bench:", err)
+		os.Exit(1)
+	}
 }
