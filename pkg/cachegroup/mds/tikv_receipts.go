@@ -211,10 +211,10 @@ func (l *TiKVShardedLeader) runReceiptGC(ctx context.Context) {
 			single = single && page.oversized
 			oldest = max(oldest, page.oldest)
 			deleted += page.deleted
-			if !page.wrapped || deleted > 0 {
-				delay = sweepInterval
-			} else {
+			if page.oversized || (page.wrapped && deleted == 0) {
 				delay = min(5*time.Second, delay*2)
+			} else {
+				delay = sweepInterval
 			}
 			if page.wrapped {
 				l.gc.round.Store(int64(time.Since(start)))

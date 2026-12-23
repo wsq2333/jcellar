@@ -196,7 +196,17 @@ func (s *slowReceiptTxn) Get(ctx context.Context, k []byte) ([]byte, error) {
 func TestTiKVReceiptGCSlowPage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		kv := newMemShardedKV()
-		l, _ := newGroup(t, kv)
+		cfg := shardedCfg(cg.RingSpecV2)
+		cfg.GroupID = "g-slow-page"
+		cfg.TakeoverWindow = 5 * time.Second
+		s, err := NewShardedStore(kv, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, err := s.Initialize(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
 		key := func(i int) string { return string(l.receiptKey(fmt.Sprintf("%03d", i))) }
 		const count = 18
 		bad := bytes.Repeat([]byte("x"), maxSweepBytes+1)
@@ -209,8 +219,8 @@ func TestTiKVReceiptGCSlowPage(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
 		go func() { done <- l.Run(ctx, 200*time.Millisecond) }()
-		for i := 0; i < 600 && l.ReceiptGCStats().Round == 0; i++ {
-			time.Sleep(10 * time.Millisecond)
+		for i := 0; i < 1500 && l.ReceiptGCStats().Round == 0; i++ {
+			time.Sleep(100 * time.Millisecond)
 		}
 		cancel()
 		if err := <-done; !errors.Is(err, context.Canceled) {
@@ -219,6 +229,9 @@ func TestTiKVReceiptGCSlowPage(t *testing.T) {
 		stats := l.ReceiptGCStats()
 		if stats.Failures != 2 || stats.Deleted != 1 || stats.Invalid != count || slow.scans < 2 || len(slow.keys) != count+2 {
 			t.Fatal(stats, slow.scans, slow.keys)
+		}
+		if stats.Round < 30*time.Second {
+			t.Fatalf("expected backoff across consecutive oversized receipts, round=%s", stats.Round)
 		}
 		if slow.keys[0] != key(0) {
 			t.Fatal("first attempt", slow.keys)

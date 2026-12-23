@@ -337,7 +337,21 @@ func TestTiKVShardedSameTermGrace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		kv := newMemShardedKV()
 		kv.nowFn = time.Now
-		a, b := newGroup(t, kv)
+		cfg := shardedCfg(cg.RingSpecV2)
+		cfg.GroupID = "g-same-term-grace"
+		cfg.TakeoverWindow = 5 * time.Second
+		sa, err := NewShardedStore(kv, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := NewShardedStore(kv, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := sa.Initialize(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
 		ctx := t.Context()
 		for _, id := range []string{"lost", "live"} {
 			for _, op := range []Operation{Register, MarkReady} {
