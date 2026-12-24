@@ -92,7 +92,7 @@ func (c Config) ServeNode(ctx context.Context) error {
 		return err
 	}
 	registry, reg := newMetrics()
-	p, _, err := c.policy(k, auth.Node, &f, reg)
+	p, _, _, err := c.policy(k, auth.Node, &f, reg)
 	if err != nil {
 		return err
 	}
@@ -106,7 +106,7 @@ func (c Config) ServeNode(ctx context.Context) error {
 		return err
 	}
 	defer n.Close()
-	nodeMetrics(reg, n)
+	nodeMetrics(registry, n)
 	closeMetrics, err := c.serveMetrics(registry, nil)
 	if err != nil {
 		return err

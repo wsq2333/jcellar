@@ -128,6 +128,12 @@ func (c *muxConn) finishLocked(id uint64, st cg.Status) {
 	close(ps.done)
 }
 
+// BusyStreams reports requests rejected because MaxStreamsPerConn was full.
+func (p *MuxPool) BusyStreams() uint64 { return p.busyStreams.Load() }
+
+// BusyWriteQueue reports requests rejected because the client write queue was full.
+func (p *MuxPool) BusyWriteQueue() uint64 { return p.busyWriteQueue.Load() }
+
 func (c *muxConn) register(id uint64, ps *pendingStream) cg.Status {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -135,6 +141,7 @@ func (c *muxConn) register(id uint64, ps *pendingStream) cg.Status {
 		return c.err
 	}
 	if len(c.pending) >= c.pool.cfg.MaxStreamsPerConn {
+		c.pool.busyStreams.Add(1)
 		return cg.Busy
 	}
 	c.pending[id] = ps
@@ -331,9 +338,11 @@ type MuxPool struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu      sync.Mutex
-	conns   map[connKey][]*muxConn
-	dialing map[connKey]chan struct{}
+	busyStreams    atomic.Uint64
+	busyWriteQueue atomic.Uint64
+	mu             sync.Mutex
+	conns          map[connKey][]*muxConn
+	dialing        map[connKey]chan struct{}
 }
 
 func NewMuxPool(policy *auth.Policy, cfg MuxPoolConfig) (*MuxPool, error) {
@@ -599,6 +608,7 @@ func (p *MuxPool) doCall(ctx context.Context, key connKey, op Op, deadline time.
 			st = cg.Denied
 		case errors.Is(err, cg.Busy):
 			st = cg.Busy
+			mc.pool.busyWriteQueue.Add(1)
 		}
 		mc.abort(streamID, st, sent || st != cg.Busy)
 	} else {

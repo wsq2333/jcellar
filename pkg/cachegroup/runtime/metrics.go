@@ -31,6 +31,7 @@ import (
 	"github.com/wsq2333/jcellar/pkg/cachegroup/client"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/mds"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/node"
+	"github.com/wsq2333/jcellar/pkg/cachegroup/rpc"
 )
 
 func newMetrics() (*prometheus.Registry, prometheus.Registerer) {
@@ -71,23 +72,97 @@ func (c Config) serveMetrics(r *prometheus.Registry, ready func() bool) (func(),
 	return func() { _ = s.Close() }, nil
 }
 
-func nodeMetrics(reg prometheus.Registerer, n *node.Node) {
-	reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "fill_active", Help: "Flights including publication."}, func() float64 { return float64(n.Active()) }))
-	for label, get := range map[string]func(node.Stats) uint64{
-		"published":      func(s node.Stats) uint64 { return s.Published },
-		"publish_failed": func(s node.Stats) uint64 { return s.PublishFailed },
-		"failed":         func(s node.Stats) uint64 { return s.LoadFailed },
-		"merged":         func(s node.Stats) uint64 { return s.Merged },
-		"corrupt":        func(s node.Stats) uint64 { return s.Corrupt },
-		"cached_bytes":   func(s node.Stats) uint64 { return s.CachedBytes },
-		"hits":           func(s node.Stats) uint64 { return s.CachedHits },
-		"misses":         func(s node.Stats) uint64 { return s.CachedMisses },
-	} {
-		reg.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "fill_total", Help: "Node cache events.", ConstLabels: prometheus.Labels{"event": label}}, func() float64 { return float64(get(n.Stats())) }))
+type nodeCollector struct {
+	n          *node.Node
+	fillActive *prometheus.Desc
+	dramUsed   *prometheus.Desc
+	fillTotal  *prometheus.Desc
+	busyTotal  *prometheus.Desc
+	pubFailed  *prometheus.Desc
+}
+
+func newNodeCollector(n *node.Node) *nodeCollector {
+	return &nodeCollector{
+		n:          n,
+		fillActive: prometheus.NewDesc("cachegroup_fill_active", "Flights including publication.", nil, nil),
+		dramUsed:   prometheus.NewDesc("cachegroup_dram_used_bytes", "Current L1 DRAM cache bytes.", nil, nil),
+		fillTotal:  prometheus.NewDesc("cachegroup_fill_total", "Node cache events.", []string{"event"}, nil),
+		busyTotal:  prometheus.NewDesc("cachegroup_busy_total", "Node and RPC Busy rejections by gate.", []string{"reason"}, nil),
+		pubFailed:  prometheus.NewDesc("cachegroup_publish_failed_total", "Cache publish failures by reason.", []string{"reason"}, nil),
 	}
 }
 
-func mountMetrics(reg prometheus.Registerer, q *client.Queue, t *cg.TopologySubscriber) {
+func (c *nodeCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.fillActive
+	ch <- c.dramUsed
+	ch <- c.fillTotal
+	ch <- c.busyTotal
+	ch <- c.pubFailed
+}
+
+// Collect reads n.Stats() once per scrape so counters and totals share one
+// consistent snapshot without repeatedly locking all DRAM shards.
+func (c *nodeCollector) Collect(ch chan<- prometheus.Metric) {
+	s := c.n.Stats()
+	ch <- prometheus.MustNewConstMetric(c.fillActive, prometheus.GaugeValue, float64(c.n.Active()))
+	ch <- prometheus.MustNewConstMetric(c.dramUsed, prometheus.GaugeValue, float64(s.DRAMUsedBytes))
+	for _, ev := range []struct {
+		label string
+		val   uint64
+	}{
+		{"published", s.Published},
+		{"publish_failed", s.PublishFailed},
+		{"failed", s.LoadFailed},
+		{"merged", s.Merged},
+		{"corrupt", s.Corrupt},
+		{"cached_bytes", s.CachedBytes},
+		{"hits", s.CachedHits},
+		{"misses", s.CachedMisses},
+		{"l1_hits", s.L1Hits},
+		{"l1_misses", s.L1Misses},
+		{"l1_evictions", s.L1Evictions},
+		{"l2_hits", s.L2Hits},
+	} {
+		ch <- prometheus.MustNewConstMetric(c.fillTotal, prometheus.CounterValue, float64(ev.val), ev.label)
+	}
+	for _, b := range []struct {
+		reason string
+		val    uint64
+	}{
+		{"max_requests", s.BusyMaxRequests},
+		{"disk_reads", s.BusyDiskReads},
+		{"max_waiters", s.BusyMaxWaiters},
+		{"flight_canceled", s.BusyFlightCanceled},
+		{"max_jobs", s.BusyMaxJobs},
+		{"work_bytes", s.BusyWorkBytes},
+		{"bg_jobs", s.BusyBgJobs},
+		{"bg_bytes", s.BusyBgBytes},
+		{"bg_disk", s.BusyBgDisk},
+		{"server_streams", s.BusyServerStreams},
+		{"server_inflight", s.BusyServerInFlight},
+		{"assembly_bytes", s.BusyAssemblyBytes},
+		{"server_write_queue", s.BusyServerWriteQueue},
+	} {
+		ch <- prometheus.MustNewConstMetric(c.busyTotal, prometheus.CounterValue, float64(b.val), b.reason)
+	}
+	for _, p := range []struct {
+		reason string
+		val    uint64
+	}{
+		{"enospc", s.PublishFailedENOSPC},
+		{"canceled", s.PublishFailedCanceled},
+		{"deadline", s.PublishFailedDeadline},
+		{"other", s.PublishFailedOther},
+	} {
+		ch <- prometheus.MustNewConstMetric(c.pubFailed, prometheus.CounterValue, float64(p.val), p.reason)
+	}
+}
+
+func nodeMetrics(registry *prometheus.Registry, n *node.Node) {
+	registry.MustRegister(newNodeCollector(n))
+}
+
+func mountMetrics(reg prometheus.Registerer, q *client.Queue, t *cg.TopologySubscriber, muxPool *rpc.MuxPool) {
 	reg.MustRegister(
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "revision", Help: "Last accepted topology revision."}, func() float64 { return float64(t.Stats().Revision) }),
 		prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "reconnects_total", Help: "Topology reconnects."}, func() float64 { return float64(t.Stats().Reconnects) }),
@@ -98,6 +173,12 @@ func mountMetrics(reg prometheus.Registerer, q *client.Queue, t *cg.TopologySubs
 			}
 			return float64(total)
 		}))
+	if muxPool != nil {
+		reg.MustRegister(
+			prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "busy_total", Help: "Client RPC Busy rejections by gate.", ConstLabels: prometheus.Labels{"reason": "mux_streams"}}, func() float64 { return float64(muxPool.BusyStreams()) }),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "busy_total", Help: "Client RPC Busy rejections by gate.", ConstLabels: prometheus.Labels{"reason": "client_write_queue"}}, func() float64 { return float64(muxPool.BusyWriteQueue()) }),
+		)
+	}
 	if q == nil {
 		return
 	}

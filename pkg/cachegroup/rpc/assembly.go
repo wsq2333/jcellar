@@ -181,6 +181,7 @@ func (a *assembly) accept(ctx context.Context, h FrameHeader, payload []byte) (*
 			return nil, end && a.reject(h, WireUnsupported)
 		}
 		if len(a.active)+len(a.partial) >= a.server.cfg.MaxStreamsPerConn {
+			a.server.busyStreams.Add(1)
 			return nil, a.reject(h, WireBusy)
 		}
 		p = &partialRequest{op: h.Op, deadline: h.DeadlineUnixMs}
@@ -204,6 +205,7 @@ func (a *assembly) accept(ctx context.Context, h FrameHeader, payload []byte) (*
 		}
 	}
 	if !a.extend(p, payload) {
+		a.server.busyAssembly.Add(1)
 		return nil, a.reject(h, WireBusy)
 	}
 	if !end {
@@ -213,6 +215,7 @@ func (a *assembly) accept(ctx context.Context, h FrameHeader, payload []byte) (*
 	select {
 	case a.server.inFlight <- struct{}{}:
 	default:
+		a.server.busyInFlight.Add(1)
 		return nil, a.reject(h, WireBusy)
 	}
 	// Transfer the body to an admitted handler. The old timer may wake

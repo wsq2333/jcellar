@@ -29,8 +29,8 @@ import (
 
 type ownerPullTopo struct{ ring *cg.RingView }
 
-func (t ownerPullTopo) Current() *cg.RingView          { return t.ring }
-func (t ownerPullTopo) Refresh(context.Context) error  { return nil }
+func (t ownerPullTopo) Current() *cg.RingView         { return t.ring }
+func (t ownerPullTopo) Refresh(context.Context) error { return nil }
 
 type ownerPullSubmitter struct{ count atomic.Int64 }
 
@@ -212,5 +212,206 @@ func TestOwnerPullFallbackOnBusyAndNoSourceErrorRetry(t *testing.T) {
 	rdr.ColdReadPolicy = "unknown"
 	if _, err := rdr.ReadMapping(context.Background(), mapping, 0, buf); !errors.Is(err, cg.Invalid) {
 		t.Fatalf("invalid policy err=%v", err)
+	}
+}
+
+type slowOwnerRPC struct {
+	delay        time.Duration
+	payload      []byte
+	seenDeadline time.Time
+	cachedCalls  atomic.Int64
+	throughCalls atomic.Int64
+}
+
+func (s *slowOwnerRPC) Call(ctx context.Context, _ cg.RoutingMember, q cg.Request) cg.Reply {
+	if q.Operation == cg.ReadCached {
+		s.cachedCalls.Add(1)
+		return cg.Reply{Status: cg.Miss}
+	}
+	s.throughCalls.Add(1)
+	s.seenDeadline = q.Deadline
+	select {
+	case <-time.After(s.delay):
+		return cg.Reply{Status: cg.Data, Bytes: append([]byte(nil), s.payload[q.Range.Offset:q.Range.Offset+q.Range.Length]...)}
+	case <-ctx.Done():
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return cg.Reply{Status: cg.Deadline}
+		}
+		return cg.Reply{Status: cg.Canceled}
+	}
+}
+
+func TestOwnerPullBudgetDependsOnDirectCapability(t *testing.T) {
+	layout, ring, mapping, payload := newOwnerPullFixture(t)
+
+	// Without Direct, ReadThrough receives the full remaining budget D and succeeds
+	// even when the owner takes longer than Attempt.
+	slow := &slowOwnerRPC{delay: 120 * time.Millisecond, payload: payload}
+	rdr := &Reader{
+		Group: "g", Layout: layout, Topology: ownerPullTopo{ring},
+		RPC: slow, Direct: nil,
+		Timeout: 400 * time.Millisecond, Attempt: 50 * time.Millisecond,
+		ColdReadPolicy: ColdReadOwnerPull,
+	}
+	buf := make([]byte, 2)
+	start := time.Now()
+	if n, err := rdr.ReadMapping(context.Background(), mapping, 0, buf); err != nil || n != 2 || string(buf) != "ab" {
+		t.Fatalf("direct=nil slow owner failed: n=%d err=%v buf=%q", n, err, buf)
+	}
+	if rem := slow.seenDeadline.Sub(start); rem < 300*time.Millisecond {
+		t.Fatalf("expected full remaining budget for ReadThrough without Direct, got %s", rem)
+	}
+
+	// Shorter parent deadline must never be extended.
+	parent, cancel := context.WithTimeout(context.Background(), 90*time.Millisecond)
+	defer cancel()
+	parentDeadline, _ := parent.Deadline()
+	slowParent := &slowOwnerRPC{delay: 200 * time.Millisecond, payload: payload}
+	rdr.RPC = slowParent
+	if _, err := rdr.ReadMapping(parent, mapping, 0, buf); !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, cg.Deadline) {
+		t.Fatalf("expected deadline error under short parent ctx, got %v", err)
+	}
+	if slowParent.seenDeadline.After(parentDeadline.Add(time.Millisecond)) {
+		t.Fatalf("owner deadline %s exceeded parent deadline %s", slowParent.seenDeadline, parentDeadline)
+	}
+
+	// With Direct, ReadThrough is capped at Attempt so room remains for Direct.
+	slowWithDirect := &slowOwnerRPC{delay: 180 * time.Millisecond, payload: payload}
+	direct := &ownerPullDirect{data: payload}
+	rdr.RPC = slowWithDirect
+	rdr.Direct = direct
+	if n, err := rdr.ReadMapping(context.Background(), mapping, 1, buf); err != nil || n != 2 || string(buf) != "bc" {
+		t.Fatalf("with-Direct fallback failed: n=%d err=%v buf=%q", n, err, buf)
+	}
+	if direct.calls.Load() != 1 {
+		t.Fatalf("expected 1 Direct fallback after Attempt cap, got %d", direct.calls.Load())
+	}
+}
+
+type scriptedOwnerRPC struct {
+	fn func(context.Context, cg.RoutingMember, cg.Request) cg.Reply
+}
+
+func (s scriptedOwnerRPC) Call(ctx context.Context, m cg.RoutingMember, q cg.Request) cg.Reply {
+	return s.fn(ctx, m, q)
+}
+
+func TestOwnerPullBusyRetryAndTerminalOrder(t *testing.T) {
+	layout, ring, mapping, payload := newOwnerPullFixture(t)
+	buf := make([]byte, 2)
+
+	// 1. Busy -> backoff -> Data on the same owner without Direct.
+	var rtCalls atomic.Int64
+	var owners []string
+	var gens []uint64
+	rdr := &Reader{
+		Group: "g", Layout: layout, Topology: ownerPullTopo{ring},
+		RPC: scriptedOwnerRPC{fn: func(_ context.Context, m cg.RoutingMember, q cg.Request) cg.Reply {
+			if q.Operation == cg.ReadCached {
+				return cg.Reply{Status: cg.Miss}
+			}
+			owners = append(owners, m.NodeID)
+			gens = append(gens, m.Generation)
+			if rtCalls.Add(1) == 1 {
+				return cg.Reply{Status: cg.Busy}
+			}
+			return cg.Reply{Status: cg.Data, Bytes: append([]byte(nil), payload[q.Range.Offset:q.Range.Offset+q.Range.Length]...)}
+		}},
+		Timeout: 500 * time.Millisecond, Attempt: 100 * time.Millisecond,
+		ColdReadPolicy: ColdReadOwnerPull,
+	}
+	start := time.Now()
+	if n, err := rdr.ReadMapping(context.Background(), mapping, 0, buf); err != nil || n != 2 || string(buf) != "ab" {
+		t.Fatalf("Busy->Data retry failed: n=%d err=%v buf=%q", n, err, buf)
+	}
+	if rtCalls.Load() != 2 || time.Since(start) < busyBackoffMin || owners[0] != owners[1] || gens[0] != gens[1] {
+		t.Fatalf("unexpected retry behavior: calls=%d elapsed=%s owners=%v gens=%v", rtCalls.Load(), time.Since(start), owners, gens)
+	}
+
+	// 2. Sustained Busy exits after exactly 2 ReadThrough calls.
+	rtCalls.Store(0)
+	rdr.RPC = scriptedOwnerRPC{fn: func(_ context.Context, _ cg.RoutingMember, q cg.Request) cg.Reply {
+		if q.Operation == cg.ReadCached {
+			return cg.Reply{Status: cg.Miss}
+		}
+		rtCalls.Add(1)
+		return cg.Reply{Status: cg.Busy}
+	}}
+	if _, err := rdr.ReadMapping(context.Background(), mapping, 0, buf); !errors.Is(err, cg.Busy) || rtCalls.Load() != 2 {
+		t.Fatalf("sustained Busy: err=%v calls=%d", err, rtCalls.Load())
+	}
+
+	// 3. Busy with insufficient remaining time returns immediately without retrying.
+	rtCalls.Store(0)
+	rdr.Timeout = 40 * time.Millisecond
+	rdr.Attempt = 10 * time.Millisecond
+	if _, err := rdr.ReadMapping(context.Background(), mapping, 0, buf); !errors.Is(err, cg.Busy) || rtCalls.Load() != 1 {
+		t.Fatalf("short budget Busy: err=%v calls=%d", err, rtCalls.Load())
+	}
+	rdr.Timeout = 500 * time.Millisecond
+	rdr.Attempt = 100 * time.Millisecond
+
+	// 4. Cancel during Busy backoff returns context.Canceled cleanly.
+	ctxCancel, cancel := context.WithCancel(context.Background())
+	rdr.RPC = scriptedOwnerRPC{fn: func(_ context.Context, _ cg.RoutingMember, q cg.Request) cg.Reply {
+		if q.Operation == cg.ReadCached {
+			return cg.Reply{Status: cg.Miss}
+		}
+		go func() {
+			time.Sleep(10 * time.Millisecond)
+			cancel()
+		}()
+		return cg.Reply{Status: cg.Busy}
+	}}
+	if _, err := rdr.ReadMapping(ctxCancel, mapping, 0, buf); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected Canceled during backoff, got %v", err)
+	}
+
+	// 5. Busy -> Denied stops immediately without further retries.
+	rtCalls.Store(0)
+	rdr.RPC = scriptedOwnerRPC{fn: func(_ context.Context, _ cg.RoutingMember, q cg.Request) cg.Reply {
+		if q.Operation == cg.ReadCached {
+			return cg.Reply{Status: cg.Miss}
+		}
+		if rtCalls.Add(1) == 1 {
+			return cg.Reply{Status: cg.Busy}
+		}
+		return cg.Reply{Status: cg.Denied}
+	}}
+	if _, err := rdr.ReadMapping(context.Background(), mapping, 0, buf); !errors.Is(err, cg.Denied) || rtCalls.Load() != 2 {
+		t.Fatalf("Busy->Denied: err=%v calls=%d", err, rtCalls.Load())
+	}
+
+	// 6. Empty topology with Direct == nil returns Unavailable (not Miss).
+	emptyRdr := &Reader{
+		Group: "g", Layout: layout, Topology: ownerPullTopo{nil},
+		RPC: rdr.RPC, Timeout: 200 * time.Millisecond, Attempt: 50 * time.Millisecond,
+		ColdReadPolicy: ColdReadOwnerPull,
+	}
+	if _, err := emptyRdr.ReadMapping(context.Background(), mapping, 0, buf); !errors.Is(err, cg.Unavailable) {
+		t.Fatalf("empty topology err=%v, want Unavailable", err)
+	}
+
+	// 7. Late Data arriving after parent cancellation is NOT delivered.
+	lateCtx, lateCancel := context.WithCancel(context.Background())
+	rdr.RPC = scriptedOwnerRPC{fn: func(_ context.Context, _ cg.RoutingMember, q cg.Request) cg.Reply {
+		if q.Operation == cg.ReadCached {
+			return cg.Reply{Status: cg.Miss}
+		}
+		lateCancel()
+		return cg.Reply{Status: cg.Data, Bytes: []byte("ab")}
+	}}
+	if _, err := rdr.ReadMapping(lateCtx, mapping, 0, buf); !errors.Is(err, context.Canceled) {
+		t.Fatalf("late Data after cancel err=%v, want context.Canceled", err)
+	}
+
+	// 8. Explicit Denied wins even when parent context is canceled simultaneously.
+	denCtx, denCancel := context.WithCancel(context.Background())
+	rdr.RPC = scriptedOwnerRPC{fn: func(_ context.Context, _ cg.RoutingMember, q cg.Request) cg.Reply {
+		denCancel()
+		return cg.Reply{Status: cg.Denied}
+	}}
+	if _, err := rdr.ReadMapping(denCtx, mapping, 0, buf); !errors.Is(err, cg.Denied) {
+		t.Fatalf("Denied+cancel err=%v, want Denied", err)
 	}
 }

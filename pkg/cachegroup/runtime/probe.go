@@ -22,10 +22,10 @@ import (
 	"sync"
 	"time"
 
+	meta "github.com/wsq2333/jcellar/pkg/adapter/juicefs"
 	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/auth"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/node"
-	meta "github.com/wsq2333/jcellar/pkg/adapter/juicefs"
 )
 
 // Probe deliberately has no direct-read capability, load queue or fallback.
@@ -64,7 +64,7 @@ func (c Config) NewProbe(ctx context.Context, f *meta.Format) (*Probe, error) {
 	if err != nil {
 		return nil, err
 	}
-	p, layout, err := c.policy(k, auth.Mount, f, nil)
+	p, layout, _, err := c.policy(k, auth.Mount, f, nil)
 	if err != nil {
 		return nil, err
 	}

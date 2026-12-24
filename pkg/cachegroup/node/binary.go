@@ -62,5 +62,6 @@ func (n *Node) ServeBinary(ctx context.Context, l net.Listener, cfg rpc.ServerCo
 	if err != nil {
 		return err
 	}
+	n.binarySrv.Store(srv)
 	return srv.Serve(ctx, l)
 }

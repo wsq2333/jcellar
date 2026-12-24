@@ -18,12 +18,14 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"io"
+	"os"
 	"sync/atomic"
 	"time"
 
-	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 	"github.com/prometheus/client_golang/prometheus"
+	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 	"golang.org/x/time/rate"
 )
 
@@ -148,6 +150,25 @@ func (p *sourcePath) admit(ctx context.Context) error {
 	return nil
 }
 
+func sourceOutcome(err error) string {
+	switch {
+	case err == nil:
+		return "ok"
+	case errors.Is(err, context.Canceled), errors.Is(err, cg.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, cg.Deadline):
+		return "deadline"
+	case errors.Is(err, os.ErrNotExist):
+		return "not_found"
+	case errors.Is(err, cg.Denied):
+		return "denied"
+	case errors.Is(err, cg.Unavailable):
+		return "unavailable"
+	default:
+		return "error"
+	}
+}
+
 func (p *sourcePath) finish(err error) {
 	if p == nil {
 		return
@@ -157,11 +178,7 @@ func (p *sourcePath) finish(err error) {
 		<-p.slots
 	}
 	if p.outcomes != nil {
-		result := "ok"
-		if err != nil {
-			result = "error"
-		}
-		p.outcomes.WithLabelValues(result).Inc()
+		p.outcomes.WithLabelValues(sourceOutcome(err)).Inc()
 	}
 }
 

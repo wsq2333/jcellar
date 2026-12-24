@@ -87,10 +87,10 @@ type Config struct {
 // NodeRuntimeConfig overrides jcellar-node engine limits, cache mode, L1 DRAM,
 // multi-disk paths, and binary/HTTP RPC listeners.
 type NodeRuntimeConfig struct {
-	Mode              node.Mode `json:"Mode,omitempty"`              // "" -> "fs_cache"
-	Eviction          string    `json:"Eviction,omitempty"`          // "" -> mode default (sieve/lru)
-	Directories       []string  `json:"Directories,omitempty"`       // overrides Config.Directory
-	DRAMBytes         int64     `json:"DRAMBytes,omitempty"`         // 0 disables L1
+	Mode              node.Mode `json:"Mode,omitempty"`        // "" -> "fs_cache"
+	Eviction          string    `json:"Eviction,omitempty"`    // "" -> mode default (sieve/lru)
+	Directories       []string  `json:"Directories,omitempty"` // overrides Config.Directory
+	DRAMBytes         int64     `json:"DRAMBytes,omitempty"`   // 0 disables L1
 	MaxDRAMEntryBytes int64     `json:"MaxDRAMEntryBytes,omitempty"`
 	WorkBytes         int64     `json:"WorkBytes,omitempty"`         // default 256<<20
 	BackgroundBytes   int64     `json:"BackgroundBytes,omitempty"`   // default 128<<20
@@ -500,34 +500,34 @@ func (c Config) control(k credentials) (*controlClient, error) {
 		}}, IdleConnTimeout: 30 * time.Second}
 	return &controlClient{c.ControlURL, c.Group, &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
-func (c Config) policy(k credentials, role auth.Role, f *meta.Format, reg prometheus.Registerer) (*auth.Policy, cg.VolumeLayout, error) {
+func (c Config) policy(k credentials, role auth.Role, f *meta.Format, reg prometheus.Registerer) (*auth.Policy, cg.VolumeLayout, bool, error) {
 	if f == nil || c.VolumeUUID == "" || c.VolumeUUID != f.UUID {
-		return nil, cg.VolumeLayout{}, cg.Denied
+		return nil, cg.VolumeLayout{}, false, cg.Denied
 	}
 	subject := auth.PeerIdentity{Domain: c.Domain, Role: role, ID: c.ID}
 	var source *auth.ReadOnlySource
 	if c.OSSFile != "" {
 		var cfg auth.OSSConfig
 		if e := readConfig(c.OSSFile, &cfg); e != nil {
-			return nil, cg.VolumeLayout{}, e
+			return nil, cg.VolumeLayout{}, false, e
 		}
 		cfg.Identity = subject
 		var err error
 		source, err = auth.OSSSource(cfg)
 		if err != nil {
-			return nil, cg.VolumeLayout{}, err
+			return nil, cg.VolumeLayout{}, false, err
 		}
 	}
 	if source != nil {
 		if err := source.BindSource(c.SourceLimits, reg); err != nil {
-			return nil, cg.VolumeLayout{}, err
+			return nil, cg.VolumeLayout{}, false, err
 		}
 	} else if c.SourceLimits != nil {
-		return nil, cg.VolumeLayout{}, cg.Invalid
+		return nil, cg.VolumeLayout{}, false, cg.Invalid
 	}
 	b, err := volumeconfig.FromFormat(f, source, source == nil && role == auth.Mount)
 	if err != nil {
-		return nil, b.Layout, err
+		return nil, b.Layout, false, err
 	}
 	pc := auth.Config{Self: subject, CertPEM: k.cert, KeyPEM: k.key, Roots: k.roots, Volumes: []auth.VolumeBinding{b}}
 	if role == auth.Mount {
@@ -535,7 +535,7 @@ func (c Config) policy(k credentials, role auth.Role, f *meta.Format, reg promet
 	} else {
 		for _, id := range c.ProbeMounts {
 			if slices.Contains(c.Mounts, id) {
-				return nil, b.Layout, cg.Invalid
+				return nil, b.Layout, false, cg.Invalid
 			}
 			pc.Grants = append(pc.Grants, auth.Grant{Subject: auth.PeerIdentity{Domain: c.Domain, Role: auth.Mount, ID: id}, Group: c.Group, Volume: b.Layout.UUID, Operation: cg.ReadCached})
 		}
@@ -546,7 +546,7 @@ func (c Config) policy(k credentials, role auth.Role, f *meta.Format, reg promet
 		}
 	}
 	p, err := auth.New(pc)
-	return p, b.Layout, err
+	return p, b.Layout, source != nil, err
 }
 
 func StartMount(ctx context.Context, path string, f *meta.Format) (*client.Reader, func(), error) {
@@ -578,7 +578,7 @@ func StartMountWithMetrics(ctx context.Context, path string, f *meta.Format, par
 		}
 	}
 	registry, reg := newMetrics()
-	p, layout, err := c.policy(k, auth.Mount, f, reg)
+	p, layout, hasDirect, err := c.policy(k, auth.Mount, f, reg)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -593,6 +593,7 @@ func StartMountWithMetrics(ctx context.Context, path string, f *meta.Format, par
 	}
 	var rpcClient client.RPC
 	var closePool func()
+	var muxPool *rpc.MuxPool
 	if rt.rpcMode == "binary" {
 		mp, mpErr := rpc.NewMuxPool(p, rpc.MuxPoolConfig{
 			ConnsPerNode:      rt.maxConnsPerNode,
@@ -603,6 +604,7 @@ func StartMountWithMetrics(ctx context.Context, path string, f *meta.Format, par
 			ctl.http.CloseIdleConnections()
 			return nil, nil, mpErr
 		}
+		muxPool = mp
 		rpcClient = mp
 		closePool = mp.Close
 	} else {
@@ -633,7 +635,7 @@ func StartMountWithMetrics(ctx context.Context, path string, f *meta.Format, par
 		loads = q
 		closeQueue = q.Close
 	}
-	mountMetrics(reg, q, t)
+	mountMetrics(reg, q, t, muxPool)
 	cleanup := func() {
 		p.Revoke()
 		stop()
@@ -648,20 +650,26 @@ func StartMountWithMetrics(ctx context.Context, path string, f *meta.Format, par
 			return nil, nil, e
 		}
 	}
+	// Only expose Direct when the mount actually bound an independent source
+	// identity; otherwise Reader would reserve budget for an unavailable path.
+	var direct client.Direct
+	if hasDirect {
+		direct = observed
+	}
 	return &client.Reader{
-		Group:          c.Group,
-		Layout:         layout,
-		Topology:       t,
-		RPC:            observed,
-		Direct:         observed,
-		Loads:          loads,
-		Timeout:        rt.readerTimeout,
-		Attempt:        rt.readerAttempt,
-		ColdReadPolicy: rt.coldReadPolicy,
-	}, sync.OnceFunc(func() {
-		cleanup()
-		if parent != nil {
-			parent.Unregister(registry)
-		}
-	}), nil
+			Group:          c.Group,
+			Layout:         layout,
+			Topology:       t,
+			RPC:            observed,
+			Direct:         direct,
+			Loads:          loads,
+			Timeout:        rt.readerTimeout,
+			Attempt:        rt.readerAttempt,
+			ColdReadPolicy: rt.coldReadPolicy,
+		}, sync.OnceFunc(func() {
+			cleanup()
+			if parent != nil {
+				parent.Unregister(registry)
+			}
+		}), nil
 }

@@ -21,10 +21,13 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 	"github.com/wsq2333/jcellar/pkg/cachegroup/auth"
+	"github.com/wsq2333/jcellar/pkg/cachegroup/rpc"
 )
 
 type Config struct {
@@ -45,6 +48,14 @@ type Stats struct {
 	OldestAgeSeconds                                      float64
 	Load, Through                                         auth.SourceRead
 	Merged, Corrupt, Published, PublishFailed, LoadFailed uint64
+	BusyMaxRequests, BusyDiskReads, BusyMaxWaiters        uint64
+	BusyFlightCanceled                                    uint64
+	BusyMaxJobs, BusyWorkBytes                            uint64
+	BusyBgJobs, BusyBgBytes, BusyBgDisk                   uint64
+	BusyServerStreams, BusyServerInFlight                 uint64
+	BusyAssemblyBytes, BusyServerWriteQueue               uint64
+	PublishFailedENOSPC, PublishFailedCanceled            uint64
+	PublishFailedDeadline, PublishFailedOther             uint64
 }
 type policy interface {
 	Authorize(auth.Peer, cg.Request) error
@@ -68,25 +79,39 @@ type flight struct {
 	finished   bool
 }
 type Node struct {
-	cfg              Config
-	mode             Mode
-	transportPolicy  *auth.Policy
-	policy           policy
-	l1               *DRAMCache
-	disk             store
-	owned            *multiDisk
-	ctx              context.Context
-	cancel           context.CancelFunc
-	mu               sync.Mutex
-	jobs             map[block]*flight
-	count            int
-	used             int64
-	draining, closed bool
-	workers          chan struct{}
-	requests         chan struct{}
-	diskReads        chan struct{}
-	wg               sync.WaitGroup
-	stats            Stats
+	cfg                Config
+	mode               Mode
+	transportPolicy    *auth.Policy
+	policy             policy
+	l1                 *DRAMCache
+	disk               store
+	owned              *multiDisk
+	ctx                context.Context
+	cancel             context.CancelFunc
+	mu                 sync.Mutex
+	jobs               map[block]*flight
+	count              int
+	used               int64
+	draining, closed   bool
+	workers            chan struct{}
+	requests           chan struct{}
+	diskReads          chan struct{}
+	wg                 sync.WaitGroup
+	stats              Stats
+	busyMaxRequests    atomic.Uint64
+	busyDiskReads      atomic.Uint64
+	busyMaxWaiters     atomic.Uint64
+	busyFlightCanceled atomic.Uint64
+	busyMaxJobs        atomic.Uint64
+	busyWorkBytes      atomic.Uint64
+	busyBgJobs         atomic.Uint64
+	busyBgBytes        atomic.Uint64
+	busyBgDisk         atomic.Uint64
+	pubFailENOSPC      atomic.Uint64
+	pubFailCanceled    atomic.Uint64
+	pubFailDeadline    atomic.Uint64
+	pubFailOther       atomic.Uint64
+	binarySrv          atomic.Pointer[rpc.Server]
 }
 
 func Open(c Config, p *auth.Policy) (*Node, error) {
@@ -130,6 +155,26 @@ func (n *Node) Stats() Stats {
 		st.DRAMUsedBytes = ls.UsedBytes
 		st.OldestAgeSeconds = ls.OldestAgeSeconds
 	}
+	st.BusyMaxRequests = n.busyMaxRequests.Load()
+	st.BusyDiskReads = n.busyDiskReads.Load()
+	st.BusyMaxWaiters = n.busyMaxWaiters.Load()
+	st.BusyFlightCanceled = n.busyFlightCanceled.Load()
+	st.BusyMaxJobs = n.busyMaxJobs.Load()
+	st.BusyWorkBytes = n.busyWorkBytes.Load()
+	st.BusyBgJobs = n.busyBgJobs.Load()
+	st.BusyBgBytes = n.busyBgBytes.Load()
+	st.BusyBgDisk = n.busyBgDisk.Load()
+	if srv := n.binarySrv.Load(); srv != nil {
+		ss := srv.Stats()
+		st.BusyServerStreams = ss.BusyStreams
+		st.BusyServerInFlight = ss.BusyInFlight
+		st.BusyAssemblyBytes = ss.BusyAssemblyBytes
+		st.BusyServerWriteQueue = ss.BusyWriteQueue
+	}
+	st.PublishFailedENOSPC = n.pubFailENOSPC.Load()
+	st.PublishFailedCanceled = n.pubFailCanceled.Load()
+	st.PublishFailedDeadline = n.pubFailDeadline.Load()
+	st.PublishFailedOther = n.pubFailOther.Load()
 	return st
 }
 func (n *Node) Drain() { n.mu.Lock(); n.draining = true; n.mu.Unlock() }
@@ -166,6 +211,7 @@ func (n *Node) lookup(ctx context.Context, b block, rng cg.BlockRange, wantRange
 	select {
 	case n.diskReads <- struct{}{}:
 	default:
+		n.busyDiskReads.Add(1)
 		return nil, cg.Busy
 	}
 	done := make(chan cg.Reply, 1)
@@ -212,6 +258,7 @@ func (n *Node) Handle(ctx context.Context, peer auth.Peer, r cg.Request) cg.Repl
 	case n.requests <- struct{}{}:
 		defer func() { <-n.requests }()
 	default:
+		n.busyMaxRequests.Add(1)
 		return answer(cg.Busy)
 	}
 	deadline := time.Now().Add(n.cfg.WorkTimeout)
@@ -315,6 +362,7 @@ func (n *Node) Handle(ctx context.Context, peer auth.Peer, r cg.Request) cg.Repl
 	}
 	// A non-readable cache disk must not suppress an authorized source read.
 	if st == cg.Unavailable && r.Operation == cg.SubmitLoad {
+		n.busyBgDisk.Add(1)
 		return answer(cg.Busy)
 	}
 	n.mu.Lock()
@@ -328,8 +376,15 @@ func (n *Node) Handle(ctx context.Context, peer auth.Peer, r cg.Request) cg.Repl
 	}
 	j := n.jobs[b]
 	if j != nil {
-		if j.ctx.Err() != nil || (r.Operation == cg.ReadThrough && j.waiters >= n.cfg.MaxWaiters) {
+		flightCanceled := j.ctx.Err() != nil
+		waitersFull := r.Operation == cg.ReadThrough && j.waiters >= n.cfg.MaxWaiters
+		if flightCanceled || waitersFull {
 			n.mu.Unlock()
+			if flightCanceled {
+				n.busyFlightCanceled.Add(1)
+			} else {
+				n.busyMaxWaiters.Add(1)
+			}
 			return answer(cg.Busy)
 		}
 		n.stats.Merged++
@@ -342,13 +397,29 @@ func (n *Node) Handle(ctx context.Context, peer auth.Peer, r cg.Request) cg.Repl
 			}
 			if blockDiskSize(b.key.BlockLength) > diskLimit || (n.owned != nil && !n.owned.pick(b).canPublish()) {
 				n.mu.Unlock()
+				n.busyBgDisk.Add(1)
 				return answer(cg.Busy)
 			}
 			limit, count = n.cfg.BackgroundBytes, n.cfg.BackgroundJobs
 		}
 		size := int64(b.key.BlockLength)
-		if n.count >= count || size > limit-n.used {
+		jobsFull := n.count >= count
+		bytesFull := size > limit-n.used
+		if jobsFull || bytesFull {
 			n.mu.Unlock()
+			if r.Operation == cg.SubmitLoad {
+				if jobsFull {
+					n.busyBgJobs.Add(1)
+				} else {
+					n.busyBgBytes.Add(1)
+				}
+			} else {
+				if jobsFull {
+					n.busyMaxJobs.Add(1)
+				} else {
+					n.busyWorkBytes.Add(1)
+				}
+			}
 			return answer(cg.Busy)
 		}
 		deadline := time.Now().Add(n.cfg.WorkTimeout)
@@ -429,6 +500,7 @@ func (n *Node) fill(b block, j *flight, peer auth.Peer, r cg.Request) {
 		st = failure(err)
 	} else if bg && n.owned != nil && !n.owned.pick(b).canPublish() {
 		// A previous worker may have filled this disk while we waited.
+		n.busyBgDisk.Add(1)
 		st = cg.Busy
 	} else {
 		data, st = n.disk.read(b)
@@ -474,6 +546,16 @@ func (n *Node) fill(b block, j *flight, peer auth.Peer, r cg.Request) {
 	if write && st == cg.Data {
 		if writeErr != nil {
 			n.stats.PublishFailed++
+			switch {
+			case errors.Is(writeErr, syscall.ENOSPC):
+				n.pubFailENOSPC.Add(1)
+			case errors.Is(writeErr, context.Canceled):
+				n.pubFailCanceled.Add(1)
+			case errors.Is(writeErr, context.DeadlineExceeded):
+				n.pubFailDeadline.Add(1)
+			default:
+				n.pubFailOther.Add(1)
+			}
 		} else {
 			n.stats.Published++
 			if n.l1.Enabled() {

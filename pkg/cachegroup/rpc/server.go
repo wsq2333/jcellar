@@ -75,14 +75,36 @@ func (c ServerConfig) withDefaults() ServerConfig {
 	return c
 }
 
+// ServerStats reports binary RPC server admission and queue rejections.
+type ServerStats struct {
+	BusyStreams       uint64
+	BusyInFlight      uint64
+	BusyAssemblyBytes uint64
+	BusyWriteQueue    uint64
+}
+
 // Server serves the 32B binary multiplexed mTLS RPC protocol.
 type Server struct {
-	cfg          ServerConfig
-	policy       *auth.Policy
-	handler      Handler
-	inFlight     chan struct{}
-	wg           sync.WaitGroup
-	partialBytes atomic.Int64
+	cfg            ServerConfig
+	policy         *auth.Policy
+	handler        Handler
+	inFlight       chan struct{}
+	wg             sync.WaitGroup
+	partialBytes   atomic.Int64
+	busyStreams    atomic.Uint64
+	busyInFlight   atomic.Uint64
+	busyAssembly   atomic.Uint64
+	busyWriteQueue atomic.Uint64
+}
+
+// Stats returns a snapshot of binary RPC server rejection counters.
+func (s *Server) Stats() ServerStats {
+	return ServerStats{
+		BusyStreams:       s.busyStreams.Load(),
+		BusyInFlight:      s.busyInFlight.Load(),
+		BusyAssemblyBytes: s.busyAssembly.Load(),
+		BusyWriteQueue:    s.busyWriteQueue.Load(),
+	}
 }
 
 func NewServer(policy *auth.Policy, handler Handler, cfg ServerConfig) (*Server, error) {
@@ -270,6 +292,7 @@ func (s *Server) dispatch(ctx context.Context, writer *priorityWriter, peer auth
 		return
 	}
 	if !sent && errors.Is(err, cg.Busy) {
+		s.busyWriteQueue.Add(1)
 		// Preserve terminal header-only replies, especially Denied.
 		if len(resp) > 0 {
 			h.Status = WireBusy

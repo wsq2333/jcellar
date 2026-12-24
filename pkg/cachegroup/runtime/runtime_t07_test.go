@@ -219,8 +219,8 @@ func TestRuntimeBinaryAndHTTPServe(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeMount()
-	if rdr.ColdReadPolicy != client.ColdReadOwnerPull || rdr.Loads != nil || rdr.Direct == nil {
-		t.Fatalf("unexpected reader config: policy=%q loads=%v", rdr.ColdReadPolicy, rdr.Loads)
+	if rdr.ColdReadPolicy != client.ColdReadOwnerPull || rdr.Loads != nil || rdr.Direct != nil {
+		t.Fatalf("unexpected reader config: policy=%q loads=%v direct=%v", rdr.ColdReadPolicy, rdr.Loads, rdr.Direct)
 	}
 
 	// Sanity check unauthorized outsider mount cannot fetch topology via binary/control path.

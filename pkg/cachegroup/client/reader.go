@@ -20,9 +20,16 @@ package client
 import (
 	"context"
 	"errors"
-	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 	"io"
+	"math/rand/v2"
 	"time"
+
+	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
+)
+
+const (
+	busyBackoffMin = 50 * time.Millisecond
+	busyBackoffMax = 100 * time.Millisecond
 )
 
 type Topology interface {
@@ -125,6 +132,12 @@ func (r *Reader) read(ctx context.Context, k cg.BlockKey, span cg.BlockRange) ([
 	if ok {
 		var data []byte
 		data, st = r.attempt(ctx, m, q)
+		if st == cg.Denied {
+			return nil, cg.Denied
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if st == cg.Data {
 			return data, nil
 		}
@@ -145,6 +158,12 @@ func (r *Reader) read(ctx context.Context, k cg.BlockKey, span cg.BlockRange) ([
 			m, q.SeenRevision, ok = r.route(k, &m)
 			if ok {
 				data, st = r.attempt(ctx, m, q)
+				if st == cg.Denied {
+					return nil, cg.Denied
+				}
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				if st == cg.Data {
 					return data, nil
 				}
@@ -152,6 +171,9 @@ func (r *Reader) read(ctx context.Context, k cg.BlockKey, span cg.BlockRange) ([
 				ok = st == cg.Miss || st == cg.Corrupt
 			}
 		}
+	}
+	if st == cg.Denied {
+		return nil, cg.Denied
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -215,14 +237,18 @@ func (r *Reader) read(ctx context.Context, k cg.BlockKey, span cg.BlockRange) ([
 }
 
 // readOwnerPull sends cold misses to the healthy owner via ReadThrough so
-// sequential range reads coalesce into a single source GET. Only non-Denied
+// sequential range reads coalesce into a single source GET. With Direct, non-Denied
 // owner failures fall back to Direct (without submitting background Loads).
+// Without Direct, a transient Busy retries the same owner once after a bounded
+// cancelable backoff within the original deadline.
 func (r *Reader) readOwnerPull(ctx context.Context, m cg.RoutingMember, q cg.Request, ok bool, cacheStatus cg.Status, deadline time.Time) ([]byte, error) {
 	if cacheStatus == cg.Denied {
 		return nil, cg.Denied
 	}
 	fallbackStatus := cacheStatus
-	if ok {
+	if !ok {
+		fallbackStatus = cg.Unavailable
+	} else {
 		rtReq := q
 		rtReq.Operation = cg.ReadThrough
 		var data []byte
@@ -233,14 +259,42 @@ func (r *Reader) readOwnerPull(ctx context.Context, m cg.RoutingMember, q cg.Req
 			rtReq.Deadline = deadline
 			data, rtStatus = rtReq.Result(r.RPC.Call(ctx, m, rtReq))
 		}
-		if rtStatus == cg.Data {
-			return data, nil
-		}
 		if rtStatus == cg.Denied {
 			return nil, cg.Denied
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if rtStatus == cg.Data {
+			return data, nil
+		}
+		if r.Direct == nil && rtStatus == cg.Busy {
+			wait := busyBackoffMin + time.Duration(rand.Int64N(int64(busyBackoffMax-busyBackoffMin)+1))
+			if time.Until(deadline) <= wait {
+				return nil, cg.Busy
+			}
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return nil, ctx.Err()
+			case <-t.C:
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			rtReq.Deadline = deadline
+			data, rtStatus = rtReq.Result(r.RPC.Call(ctx, m, rtReq))
+			if rtStatus == cg.Denied {
+				return nil, cg.Denied
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if rtStatus == cg.Data {
+				return data, nil
+			}
+			return nil, rtStatus
 		}
 		if rtStatus != cg.Unavailable && rtStatus != cg.Busy && rtStatus != cg.StaleRoute {
 			return nil, rtStatus
