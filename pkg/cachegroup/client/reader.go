@@ -28,9 +28,29 @@ import (
 )
 
 const (
-	busyBackoffMin = 50 * time.Millisecond
-	busyBackoffMax = 100 * time.Millisecond
+	cacheBusyBackoffMin = 10 * time.Millisecond
+	cacheBusyBackoffMax = 25 * time.Millisecond
+	busyBackoffMin      = 50 * time.Millisecond
+	busyBackoffMax      = 100 * time.Millisecond
 )
+
+func waitBackoff(ctx context.Context, deadline time.Time, low, high time.Duration) (bool, error) {
+	wait := low + time.Duration(rand.Int64N(int64(high-low)+1))
+	if time.Until(deadline) <= wait {
+		return false, nil
+	}
+	t := time.NewTimer(wait)
+	select {
+	case <-ctx.Done():
+		t.Stop()
+		return false, ctx.Err()
+	case <-t.C:
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 
 type Topology interface {
 	Current() *cg.RingView
@@ -165,7 +185,28 @@ func (r *Reader) readInto(ctx context.Context, k cg.BlockKey, span cg.BlockRange
 		if st == cg.Data {
 			return data, nil
 		}
-		if cg.AfterCacheRead(st, r.Direct != nil, false) == cg.ReselectNode {
+		if st == cg.Busy && r.Direct == nil && r.ColdReadPolicy == ColdReadOwnerPull {
+			waited, err := waitBackoff(ctx, deadline, cacheBusyBackoffMin, cacheBusyBackoffMax)
+			if err != nil {
+				return nil, err
+			}
+			if !waited {
+				return nil, cg.Busy
+			}
+			data, st = r.attemptInto(ctx, m, q, dst)
+			if st == cg.Denied {
+				return nil, cg.Denied
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if st == cg.Data {
+				return data, nil
+			}
+			if st != cg.Miss && st != cg.Corrupt {
+				return nil, st
+			}
+		} else if cg.AfterCacheRead(st, r.Direct != nil, false) == cg.ReselectNode {
 			c, stop := context.WithTimeout(ctx, min(r.Attempt, time.Until(deadline)/2))
 			err := r.Topology.Refresh(c)
 			stop()
@@ -272,6 +313,10 @@ func (r *Reader) readOwnerPull(ctx context.Context, m cg.RoutingMember, q cg.Req
 	fallbackStatus := cacheStatus
 	if !ok {
 		fallbackStatus = cg.Unavailable
+	} else if r.Direct != nil && cacheStatus == cg.Busy {
+		// Owner just rejected ReadCached as Busy; go straight to Direct instead
+		// of piling a ReadThrough onto the saturated owner.
+		fallbackStatus = cg.Busy
 	} else {
 		rtReq := q
 		rtReq.Operation = cg.ReadThrough
@@ -293,19 +338,12 @@ func (r *Reader) readOwnerPull(ctx context.Context, m cg.RoutingMember, q cg.Req
 			return data, nil
 		}
 		if r.Direct == nil && rtStatus == cg.Busy {
-			wait := busyBackoffMin + time.Duration(rand.Int64N(int64(busyBackoffMax-busyBackoffMin)+1))
-			if time.Until(deadline) <= wait {
-				return nil, cg.Busy
-			}
-			t := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-				t.Stop()
-				return nil, ctx.Err()
-			case <-t.C:
-			}
-			if err := ctx.Err(); err != nil {
+			waited, err := waitBackoff(ctx, deadline, busyBackoffMin, busyBackoffMax)
+			if err != nil {
 				return nil, err
+			}
+			if !waited {
+				return nil, cg.Busy
 			}
 			rtReq.Deadline = deadline
 			data, rtStatus = rtReq.Result(r.callRPC(ctx, m, rtReq, dst))

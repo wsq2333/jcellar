@@ -98,7 +98,7 @@ type NodeRuntimeConfig struct {
 	BackgroundJobs    int       `json:"BackgroundJobs,omitempty"`    // default 8
 	BackgroundWorkers int       `json:"BackgroundWorkers,omitempty"` // default 4
 	MaxWaiters        int       `json:"MaxWaiters,omitempty"`        // default 128
-	MaxRequests       int       `json:"MaxRequests,omitempty"`       // default 128
+	MaxRequests       int       `json:"MaxRequests,omitempty"`       // default 512
 	MaxConns          int       `json:"MaxConns,omitempty"`          // default MaxRequests (HTTP listener)
 	WorkTimeoutSecs   int       `json:"WorkTimeoutSecs,omitempty"`   // default 10
 	RPCMode           string    `json:"RPCMode,omitempty"`           // "http" (default) | "binary" | "both"
@@ -208,7 +208,7 @@ func (c Config) nodeRuntime() (node.Config, string, string, rpc.ServerConfig, er
 	}
 	maxRequests := nr.MaxRequests
 	if maxRequests == 0 {
-		maxRequests = 128
+		maxRequests = 512
 	}
 	if maxJobs <= bgJobs || bgJobs < 1 || bgWorkers < 1 || bgWorkers > bgJobs || workBytes <= bgBytes || bgBytes < 1 {
 		return node.Config{}, "", "", rpc.ServerConfig{}, cg.Invalid

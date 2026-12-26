@@ -38,9 +38,9 @@ func TestRuntimeNodeAndClientConfigValidation(t *testing.T) {
 	base := Config{Group: "g", Domain: "train", Listen: "127.0.0.1:9444", Directory: "/tmp/d", DiskBytes: 1 << 20}
 
 	// Default zero-config compatibility.
-	nc, mode, binAddr, _, err := base.nodeRuntime()
-	if err != nil || mode != "http" || binAddr != "" || nc.WorkBytes != 256<<20 || nc.MaxJobs != 16 || nc.WorkTimeout != 10*time.Second {
-		t.Fatalf("unexpected node defaults: cfg=%+v mode=%q bin=%q err=%v", nc, mode, binAddr, err)
+	nc, mode, binAddr, defSrv, err := base.nodeRuntime()
+	if err != nil || mode != "http" || binAddr != "" || nc.WorkBytes != 256<<20 || nc.MaxJobs != 16 || nc.MaxRequests != 512 || defSrv.MaxInFlight != 512 || nc.WorkTimeout != 10*time.Second {
+		t.Fatalf("unexpected node defaults: cfg=%+v srv=%+v mode=%q bin=%q err=%v", nc, defSrv, mode, binAddr, err)
 	}
 	cr, err := base.clientRuntime(cg.RingSpecV1)
 	if err != nil || cr.rpcMode != "http" || cr.coldReadPolicy != client.ColdReadDirectFirst || cr.maxConnsPerNode != 32 || cr.queue.Capacity != 256 {

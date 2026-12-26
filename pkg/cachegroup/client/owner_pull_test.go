@@ -415,3 +415,290 @@ func TestOwnerPullBusyRetryAndTerminalOrder(t *testing.T) {
 		t.Fatalf("Denied+cancel err=%v, want Denied", err)
 	}
 }
+
+type countingOwnerTopo struct {
+	ring      *cg.RingView
+	refreshes atomic.Int64
+}
+
+func (t *countingOwnerTopo) Current() *cg.RingView { return t.ring }
+func (t *countingOwnerTopo) Refresh(context.Context) error {
+	t.refreshes.Add(1)
+	return nil
+}
+
+func newTwoNodeOwnerFixture(t *testing.T) (cg.VolumeLayout, *cg.RingView, cg.RoutingMember, cg.SliceMapping, []byte) {
+	t.Helper()
+	layout := cg.VolumeLayout{UUID: [16]byte{9}, BlockSize: 4, MaxSliceSize: 16}
+	snap := cg.TopologySnapshot{
+		Major:    cg.ProtocolMajor,
+		GroupID:  "g",
+		RingSpec: cg.RingSpecV1,
+		Revision: 1,
+		Members: []cg.RoutingMember{
+			{NodeID: "n1", Address: "127.0.0.1:9444", Weight: 1, Generation: 11},
+			{NodeID: "n2", Address: "127.0.0.1:9445", Weight: 1, Generation: 22},
+		},
+	}
+	v, st := (cg.SnapshotView{}).Update(snap, "g", cg.RingSpecV1)
+	if st != cg.OK {
+		t.Fatal(st)
+	}
+	ring, st := cg.BuildRing(v)
+	if st != cg.OK {
+		t.Fatal(st)
+	}
+	mapping := cg.SliceMapping{ID: 77, Size: 4, Length: 4}
+	key, _, err := mapping.Next(layout, 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, ok := ring.Owner(key)
+	if !ok {
+		t.Fatal("missing owner")
+	}
+	return layout, ring, owner, mapping, []byte("wxyz")
+}
+
+func TestReadCachedBusyStaysOnOwner(t *testing.T) {
+	layout, ring, owner, mapping, payload := newTwoNodeOwnerFixture(t)
+	buf := make([]byte, 2)
+
+	// 1. owner_pull without Direct: Busy -> backoff -> ReadCached Data on the same owner,
+	// zero Refresh, zero backup node traffic, zero ReadThrough.
+	t.Run("owner_pull_no_direct_retry_data", func(t *testing.T) {
+		topo := &countingOwnerTopo{ring: ring}
+		var mu sync.Mutex
+		var seen []string
+		var gens []uint64
+		var cachedCalls, rtCalls atomic.Int64
+		rdr := &Reader{
+			Group: "g", Layout: layout, Topology: topo,
+			RPC: scriptedOwnerRPC{fn: func(_ context.Context, m cg.RoutingMember, q cg.Request) cg.Reply {
+				mu.Lock()
+				seen = append(seen, m.NodeID)
+				gens = append(gens, m.Generation)
+				mu.Unlock()
+				if q.Operation == cg.ReadThrough {
+					rtCalls.Add(1)
+					return cg.Reply{Status: cg.SourceError}
+				}
+				if cachedCalls.Add(1) == 1 {
+					return cg.Reply{Status: cg.Busy}
+				}
+				return cg.Reply{Status: cg.Data, Bytes: append([]byte(nil), payload[q.Range.Offset:q.Range.Offset+q.Range.Length]...)}
+			}},
+			Timeout: 500 * time.Millisecond, Attempt: 100 * time.Millisecond,
+			ColdReadPolicy: ColdReadOwnerPull,
+		}
+		start := time.Now()
+		n, err := rdr.ReadMapping(context.Background(), mapping, 0, buf)
+		elapsed := time.Since(start)
+		if err != nil || n != 2 || string(buf) != "wx" {
+			t.Fatalf("got n=%d err=%v buf=%q", n, err, buf)
+		}
+		if cachedCalls.Load() != 2 || rtCalls.Load() != 0 || topo.refreshes.Load() != 0 || elapsed < cacheBusyBackoffMin {
+			t.Fatalf("cached=%d rt=%d refreshes=%d elapsed=%s", cachedCalls.Load(), rtCalls.Load(), topo.refreshes.Load(), elapsed)
+		}
+		if len(seen) != 2 || seen[0] != owner.NodeID || seen[1] != owner.NodeID || gens[0] != owner.Generation || gens[1] != owner.Generation {
+			t.Fatalf("expected same owner %s/%d, got nodes=%v gens=%v", owner.NodeID, owner.Generation, seen, gens)
+		}
+	})
+
+	// 2. owner_pull without Direct: sustained Busy stops after 2 ReadCached calls (zero ReadThrough).
+	t.Run("owner_pull_no_direct_sustained_busy", func(t *testing.T) {
+		topo := &countingOwnerTopo{ring: ring}
+		var cachedCalls, rtCalls atomic.Int64
+		rdr := &Reader{
+			Group: "g", Layout: layout, Topology: topo,
+			RPC: scriptedOwnerRPC{fn: func(_ context.Context, m cg.RoutingMember, q cg.Request) cg.Reply {
+				if m.NodeID != owner.NodeID {
+					t.Errorf("reselected non-owner %s (owner=%s)", m.NodeID, owner.NodeID)
+				}
+				if q.Operation == cg.ReadThrough {
+					rtCalls.Add(1)
+					return cg.Reply{Status: cg.SourceError}
+				}
+				cachedCalls.Add(1)
+				return cg.Reply{Status: cg.Busy}
+			}},
+			Timeout: 500 * time.Millisecond, Attempt: 100 * time.Millisecond,
+			ColdReadPolicy: ColdReadOwnerPull,
+		}
+		if _, err := rdr.ReadMapping(context.Background(), mapping, 0, buf); !errors.Is(err, cg.Busy) {
+			t.Fatalf("got err=%v, want Busy", err)
+		}
+		if cachedCalls.Load() != 2 || rtCalls.Load() != 0 || topo.refreshes.Load() != 0 {
+			t.Fatalf("cached=%d rt=%d refreshes=%d", cachedCalls.Load(), rtCalls.Load(), topo.refreshes.Load())
+		}
+	})
+
+	// 3. owner_pull without Direct: Busy -> Miss proceeds to ReadThrough on the same owner.
+	t.Run("owner_pull_no_direct_busy_then_miss", func(t *testing.T) {
+		topo := &countingOwnerTopo{ring: ring}
+		var cachedCalls, rtCalls atomic.Int64
+		rdr := &Reader{
+			Group: "g", Layout: layout, Topology: topo,
+			RPC: scriptedOwnerRPC{fn: func(_ context.Context, m cg.RoutingMember, q cg.Request) cg.Reply {
+				if m.NodeID != owner.NodeID {
+					t.Errorf("non-owner %s called", m.NodeID)
+				}
+				if q.Operation == cg.ReadCached {
+					if cachedCalls.Add(1) == 1 {
+						return cg.Reply{Status: cg.Busy}
+					}
+					return cg.Reply{Status: cg.Miss}
+				}
+				rtCalls.Add(1)
+				return cg.Reply{Status: cg.Data, Bytes: append([]byte(nil), payload[q.Range.Offset:q.Range.Offset+q.Range.Length]...)}
+			}},
+			Timeout: 500 * time.Millisecond, Attempt: 100 * time.Millisecond,
+			ColdReadPolicy: ColdReadOwnerPull,
+		}
+		if n, err := rdr.ReadMapping(context.Background(), mapping, 1, buf); err != nil || n != 2 || string(buf) != "xy" {
+			t.Fatalf("got n=%d err=%v buf=%q", n, err, buf)
+		}
+		if cachedCalls.Load() != 2 || rtCalls.Load() != 1 || topo.refreshes.Load() != 0 {
+			t.Fatalf("cached=%d rt=%d refreshes=%d", cachedCalls.Load(), rtCalls.Load(), topo.refreshes.Load())
+		}
+	})
+
+	// 4. owner_pull without Direct: Busy -> Denied (with concurrent cancel) returns Denied.
+	t.Run("owner_pull_no_direct_busy_then_denied", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var cachedCalls, rtCalls atomic.Int64
+		rdr := &Reader{
+			Group: "g", Layout: layout, Topology: &countingOwnerTopo{ring: ring},
+			RPC: scriptedOwnerRPC{fn: func(_ context.Context, _ cg.RoutingMember, q cg.Request) cg.Reply {
+				if q.Operation == cg.ReadThrough {
+					rtCalls.Add(1)
+					return cg.Reply{Status: cg.SourceError}
+				}
+				if cachedCalls.Add(1) == 1 {
+					return cg.Reply{Status: cg.Busy}
+				}
+				cancel()
+				return cg.Reply{Status: cg.Denied}
+			}},
+			Timeout: 500 * time.Millisecond, Attempt: 100 * time.Millisecond,
+			ColdReadPolicy: ColdReadOwnerPull,
+		}
+		if _, err := rdr.ReadMapping(ctx, mapping, 0, buf); !errors.Is(err, cg.Denied) {
+			t.Fatalf("got err=%v, want Denied", err)
+		}
+		if cachedCalls.Load() != 2 || rtCalls.Load() != 0 {
+			t.Fatalf("cached=%d rt=%d", cachedCalls.Load(), rtCalls.Load())
+		}
+	})
+
+	// 5. owner_pull without Direct: short budget or cancel during backoff skips retry.
+	t.Run("owner_pull_no_direct_short_budget_and_cancel", func(t *testing.T) {
+		var cachedCalls atomic.Int64
+		rdr := &Reader{
+			Group: "g", Layout: layout, Topology: &countingOwnerTopo{ring: ring},
+			RPC: scriptedOwnerRPC{fn: func(_ context.Context, _ cg.RoutingMember, _ cg.Request) cg.Reply {
+				cachedCalls.Add(1)
+				return cg.Reply{Status: cg.Busy}
+			}},
+			Timeout: 8 * time.Millisecond, Attempt: 4 * time.Millisecond,
+			ColdReadPolicy: ColdReadOwnerPull,
+		}
+		if _, err := rdr.ReadMapping(context.Background(), mapping, 0, buf); !errors.Is(err, cg.Busy) || cachedCalls.Load() != 1 {
+			t.Fatalf("short budget: err=%v cached=%d", err, cachedCalls.Load())
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cachedCalls.Store(0)
+		rdr.Timeout = 500 * time.Millisecond
+		rdr.Attempt = 100 * time.Millisecond
+		rdr.RPC = scriptedOwnerRPC{fn: func(_ context.Context, _ cg.RoutingMember, _ cg.Request) cg.Reply {
+			cachedCalls.Add(1)
+			go func() {
+				time.Sleep(2 * time.Millisecond)
+				cancel()
+			}()
+			return cg.Reply{Status: cg.Busy}
+		}}
+		if _, err := rdr.ReadMapping(ctx, mapping, 0, buf); !errors.Is(err, context.Canceled) || cachedCalls.Load() != 1 {
+			t.Fatalf("cancel during backoff: err=%v cached=%d", err, cachedCalls.Load())
+		}
+	})
+
+	// 6. owner_pull with Direct: ReadCached Busy skips ReselectNode AND ReadThrough, goes straight to Direct.
+	t.Run("owner_pull_with_direct_skips_reselect_and_through", func(t *testing.T) {
+		topo := &countingOwnerTopo{ring: ring}
+		direct := &ownerPullDirect{data: payload}
+		loads := &ownerPullSubmitter{}
+		var cachedCalls, rtCalls atomic.Int64
+		rdr := &Reader{
+			Group: "g", Layout: layout, Topology: topo,
+			Direct: direct, Loads: loads,
+			RPC: scriptedOwnerRPC{fn: func(_ context.Context, m cg.RoutingMember, q cg.Request) cg.Reply {
+				if m.NodeID != owner.NodeID {
+					t.Errorf("non-owner %s called", m.NodeID)
+				}
+				if q.Operation == cg.ReadThrough {
+					rtCalls.Add(1)
+					return cg.Reply{Status: cg.SourceError}
+				}
+				cachedCalls.Add(1)
+				return cg.Reply{Status: cg.Busy}
+			}},
+			Timeout: 500 * time.Millisecond, Attempt: 100 * time.Millisecond,
+			ColdReadPolicy: ColdReadOwnerPull,
+		}
+		if n, err := rdr.ReadMapping(context.Background(), mapping, 0, buf); err != nil || n != 2 || string(buf) != "wx" {
+			t.Fatalf("got n=%d err=%v buf=%q", n, err, buf)
+		}
+		if cachedCalls.Load() != 1 || rtCalls.Load() != 0 || direct.calls.Load() != 1 || topo.refreshes.Load() != 0 || loads.count.Load() != 0 {
+			t.Fatalf("cached=%d rt=%d direct=%d refreshes=%d loads=%d", cachedCalls.Load(), rtCalls.Load(), direct.calls.Load(), topo.refreshes.Load(), loads.count.Load())
+		}
+	})
+
+	// 7. direct_first with and without Direct: ReadCached Busy never reselects non-owner.
+	t.Run("direct_first_busy_no_reselect", func(t *testing.T) {
+		topo := &countingOwnerTopo{ring: ring}
+		direct := &ownerPullDirect{data: payload}
+		var cachedCalls atomic.Int64
+		rdr := &Reader{
+			Group: "g", Layout: layout, Topology: topo, Direct: direct,
+			RPC: scriptedOwnerRPC{fn: func(_ context.Context, m cg.RoutingMember, _ cg.Request) cg.Reply {
+				if m.NodeID != owner.NodeID {
+					t.Errorf("non-owner %s called", m.NodeID)
+				}
+				cachedCalls.Add(1)
+				return cg.Reply{Status: cg.Busy}
+			}},
+			Timeout: 500 * time.Millisecond, Attempt: 100 * time.Millisecond,
+			ColdReadPolicy: ColdReadDirectFirst,
+		}
+		if n, err := rdr.ReadMapping(context.Background(), mapping, 0, buf); err != nil || n != 2 || string(buf) != "wx" {
+			t.Fatalf("direct_first with Direct: n=%d err=%v buf=%q", n, err, buf)
+		}
+		if cachedCalls.Load() != 1 || direct.calls.Load() != 1 || topo.refreshes.Load() != 0 {
+			t.Fatalf("direct_first with Direct: cached=%d direct=%d refreshes=%d", cachedCalls.Load(), direct.calls.Load(), topo.refreshes.Load())
+		}
+
+		// Without Direct, ReadThrough stays on the same owner.
+		cachedCalls.Store(0)
+		var rtCalls atomic.Int64
+		rdr.Direct = nil
+		rdr.RPC = scriptedOwnerRPC{fn: func(_ context.Context, m cg.RoutingMember, q cg.Request) cg.Reply {
+			if m.NodeID != owner.NodeID {
+				t.Errorf("non-owner %s called", m.NodeID)
+			}
+			if q.Operation == cg.ReadCached {
+				cachedCalls.Add(1)
+				return cg.Reply{Status: cg.Busy}
+			}
+			rtCalls.Add(1)
+			return cg.Reply{Status: cg.Data, Bytes: append([]byte(nil), payload[q.Range.Offset:q.Range.Offset+q.Range.Length]...)}
+		}}
+		if n, err := rdr.ReadMapping(context.Background(), mapping, 2, buf); err != nil || n != 2 || string(buf) != "yz" {
+			t.Fatalf("direct_first no Direct: n=%d err=%v buf=%q", n, err, buf)
+		}
+		if cachedCalls.Load() != 1 || rtCalls.Load() != 1 || topo.refreshes.Load() != 0 {
+			t.Fatalf("direct_first no Direct: cached=%d rt=%d refreshes=%d", cachedCalls.Load(), rtCalls.Load(), topo.refreshes.Load())
+		}
+	})
+}

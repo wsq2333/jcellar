@@ -100,7 +100,8 @@ func TestForegroundDecisions(t *testing.T) {
 		{Corrupt, Unavailable, true, false, []ReadAction{ReadSource, UseReadThrough}},
 		{Corrupt, Data, false, true, []ReadAction{UseReadThrough}},
 		{Unavailable, Data, true, false, []ReadAction{ReselectNode}},
-		{Busy, "", true, false, []ReadAction{ReselectNode}},
+		{Busy, Data, true, false, []ReadAction{ReadSource, ReturnAndQueueLoad}},
+		{Busy, "", false, false, []ReadAction{UseReadThrough}},
 		{StaleRoute, "", false, false, []ReadAction{ReselectNode}},
 		{Unavailable, Data, true, true, []ReadAction{ReadSource, ReturnAndQueueLoad}},
 		{Busy, "", false, true, []ReadAction{UseReadThrough}},
@@ -122,11 +123,18 @@ func TestForegroundDecisions(t *testing.T) {
 	}
 }
 
-// A logical read reselects one healthy node on the first transport failure;
-// once that budget is spent the source paths take over.
+// A logical read reselects one healthy node on the first Unavailable or
+// StaleRoute failure; Busy stays on the owner because non-owner siblings do
+// not hold the block under R=1.
 func TestReselectLadder(t *testing.T) {
 	if a := AfterCacheRead(Unavailable, true, false); a != ReselectNode {
 		t.Fatalf("first transport failure: got %v", a)
+	}
+	if a := AfterCacheRead(Busy, true, false); a != ReadSource {
+		t.Fatalf("busy with direct identity must not reselect: got %v", a)
+	}
+	if a := AfterCacheRead(Busy, false, false); a != UseReadThrough {
+		t.Fatalf("busy without direct identity must not reselect: got %v", a)
 	}
 	if a := AfterCacheRead(Busy, true, true); a != ReadSource {
 		t.Fatalf("retried cache read failed again: got %v", a)

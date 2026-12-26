@@ -150,21 +150,21 @@ const (
 	ReselectNode
 )
 
-// AfterCacheRead applies the bounded failure ladder. Transport-level outcomes
-// (Unavailable, Busy, StaleRoute) first consume the single reselection budget
-// of this logical read; content outcomes (Miss, Corrupt) go directly to the
-// source paths. ReselectNode means refresh topology at most once, pick one
-// healthy node and retry the cache read.
+// AfterCacheRead applies the bounded failure ladder. Unavailable and StaleRoute
+// first consume the single reselection budget of this logical read; Busy keeps
+// the block's owner (a non-owner sibling does not hold the block under R=1) and
+// content outcomes (Miss, Corrupt) go directly to the source paths. ReselectNode
+// means refresh topology at most once, pick one healthy node and retry the cache read.
 func AfterCacheRead(s Status, directIdentity, reselected bool) ReadAction {
 	switch s {
 	case Data:
 		return ReturnData
-	case Miss, Corrupt:
+	case Miss, Corrupt, Busy:
 		if directIdentity {
 			return ReadSource
 		}
 		return UseReadThrough
-	case Unavailable, Busy, StaleRoute:
+	case Unavailable, StaleRoute:
 		if !reselected {
 			return ReselectNode
 		}
