@@ -42,6 +42,8 @@ type RPC interface {
 
 // IntoRPC is an optional extension implemented by transports that can receive
 // response bytes directly into a caller-owned slice without an extra copy.
+// On non-Data returns dst may hold unverified partial bytes; callers must
+// ignore them.
 type IntoRPC interface {
 	CallInto(context.Context, cg.RoutingMember, cg.Request, []byte) cg.Reply
 }
@@ -69,6 +71,7 @@ type Reader struct {
 
 // ReadMapping fills dst from an already authorized, resolved file extent.
 // Partial results carry their exact byte count and the first terminal error.
+// On error dst[n:] may contain unverified partial bytes; callers must only read dst[:n].
 func (r *Reader) ReadMapping(ctx context.Context, m cg.SliceMapping, off uint32, dst []byte) (int, error) {
 	if r.Timeout <= 0 || r.Attempt <= 0 || r.Attempt >= r.Timeout || r.Topology == nil || r.RPC == nil || r.Group == "" || uint64(len(dst)) > 1<<32-1 {
 		return 0, cg.Invalid

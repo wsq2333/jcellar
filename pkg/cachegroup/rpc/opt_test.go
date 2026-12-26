@@ -19,6 +19,7 @@ package rpc_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -30,42 +31,114 @@ import (
 	"github.com/wsq2333/jcellar/pkg/cachegroup/rpc"
 )
 
-type gatedHandler struct {
-	data    []byte
-	entered chan struct{}
-	release chan struct{}
+type slowThenOKHandler struct {
+	data  []byte
+	sleep time.Duration
 }
 
-func (h *gatedHandler) HandlePOSIX(ctx context.Context, _ auth.Peer, r cg.Request) cg.Reply {
-	if h.entered != nil {
+func (h *slowThenOKHandler) HandlePOSIX(ctx context.Context, _ auth.Peer, r cg.Request) cg.Reply {
+	if r.Operation == cg.ReadThrough {
+		t := time.NewTimer(h.sleep)
+		defer t.Stop()
 		select {
-		case h.entered <- struct{}{}:
-		default:
-		}
-		select {
-		case <-h.release:
+		case <-t.C:
 		case <-ctx.Done():
 			return cg.Reply{Status: cg.Canceled}
 		}
 	}
-	return cg.Reply{Status: cg.Data, Bytes: h.data[r.Range.Offset : r.Range.Offset+r.Range.Length]}
+	return cg.Reply{Status: cg.Data, Bytes: h.data[:r.Range.Length]}
 }
 
-func (h *gatedHandler) HandleKV(context.Context, auth.Peer, rpc.Op, []byte) (cg.Status, []byte) {
+func (h *slowThenOKHandler) HandleKV(context.Context, auth.Peer, rpc.Op, []byte) (cg.Status, []byte) {
 	return cg.Unsupported, nil
+}
+
+func TestServerSlowHandlerNotCutShortByIdleTimeout(t *testing.T) {
+	serverPol, clientPol := newTestPolicies(t)
+	// Simulate IdleTimeout == WorkTimeout (default runtime config): a ReadThrough
+	// arriving shortly after a previous frame must still get the full IdleTimeout.
+	const idleTimeout = 300 * time.Millisecond
+	srv, err := rpc.NewServer(serverPol, &slowThenOKHandler{
+		data:  bytes.Repeat([]byte("S"), 4096),
+		sleep: 260 * time.Millisecond,
+	}, rpc.ServerConfig{MaxConns: 16, MaxInFlight: 16, IdleTimeout: idleTimeout})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx, l) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	pool, err := rpc.NewMuxPool(clientPol, rpc.MuxPoolConfig{ConnsPerNode: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	member := cg.RoutingMember{NodeID: "node-A", Address: l.Addr().String(), Generation: 1}
+	warmup := cg.Request{
+		Major: cg.ProtocolMajor, Operation: cg.ReadCached, GroupID: "g",
+		Key:      cg.BlockKey{VolumeUUID: [16]byte{5}, SliceID: 1, BlockLength: 4096},
+		Range:    cg.BlockRange{Offset: 0, Length: 64},
+		Deadline: time.Now().Add(2 * time.Second),
+	}
+	if rep := pool.CallInto(ctx, member, warmup, make([]byte, 64)); rep.Status != cg.Data {
+		t.Fatalf("warmup failed: %s", rep.Status)
+	}
+	// Wait ~0.20*IdleTimeout (inside the removed timeout/4 window).
+	time.Sleep(60 * time.Millisecond)
+
+	slowReq := warmup
+	slowReq.Operation = cg.ReadThrough
+	slowReq.Deadline = time.Now().Add(2 * time.Second)
+	rep := pool.CallInto(ctx, member, slowReq, make([]byte, 64))
+	if rep.Status != cg.Data || len(rep.Bytes) != 64 {
+		t.Fatalf("slow ReadThrough prematurely interrupted: status=%s len=%d", rep.Status, len(rep.Bytes))
+	}
+}
+
+func TestMaxWriteBytesValidation(t *testing.T) {
+	serverPol, clientPol := newTestPolicies(t)
+	h := &slowThenOKHandler{data: make([]byte, 64)}
+	tooSmall := rpc.MaxFramePayload // missing HeaderSize (32B)
+	exactMin := rpc.HeaderSize + rpc.MaxFramePayload
+
+	if _, err := rpc.NewServer(serverPol, h, rpc.ServerConfig{MaxWriteBytes: tooSmall}); !errors.Is(err, cg.Invalid) {
+		t.Fatalf("NewServer with MaxWriteBytes=%d: got %v, want Invalid", tooSmall, err)
+	}
+	if _, err := rpc.NewMuxPool(clientPol, rpc.MuxPoolConfig{MaxWriteBytes: tooSmall}); !errors.Is(err, cg.Invalid) {
+		t.Fatalf("NewMuxPool with MaxWriteBytes=%d: got %v, want Invalid", tooSmall, err)
+	}
+	if _, err := rpc.NewServer(serverPol, h, rpc.ServerConfig{MaxWriteBytes: exactMin}); err != nil {
+		t.Fatalf("NewServer with MaxWriteBytes=%d failed: %v", exactMin, err)
+	}
+	p, err := rpc.NewMuxPool(clientPol, rpc.MuxPoolConfig{MaxWriteBytes: exactMin})
+	if err != nil {
+		t.Fatalf("NewMuxPool with MaxWriteBytes=%d failed: %v", exactMin, err)
+	}
+	p.Close()
 }
 
 type connCountingHandler struct {
 	data    []byte
-	gate    chan struct{}
-	entered atomic.Int32
+	gates   []chan struct{}
+	entered []atomic.Bool
 }
 
 func (h *connCountingHandler) HandlePOSIX(ctx context.Context, _ auth.Peer, r cg.Request) cg.Reply {
-	if h.gate != nil && r.Key.SliceID == 1 {
-		h.entered.Add(1)
+	if r.Key.SliceID == 1 {
+		idx := int(r.Key.BlockIndex)
+		h.entered[idx].Store(true)
 		select {
-		case <-h.gate:
+		case <-h.gates[idx]:
 		case <-ctx.Done():
 		}
 	}
@@ -110,76 +183,49 @@ func (c *readCountConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func TestCallIntoCancelNoPostReturnWrite(t *testing.T) {
-	const size = 512 << 10 // > MaxFramePayload so multiple frames arrive
-	data := bytes.Repeat([]byte("M"), size)
-	serverPol, clientPol := newTestPolicies(t)
-	h := &gatedHandler{
-		data:    data,
-		entered: make(chan struct{}, 2000),
-		release: make(chan struct{}),
-	}
-	srv, err := rpc.NewServer(serverPol, h, rpc.ServerConfig{MaxConns: 64, MaxInFlight: 512})
-	if err != nil {
-		t.Fatal(err)
-	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(ctx, l) }()
-	defer func() {
-		close(h.release)
-		cancel()
-		<-done
-	}()
-
-	pool, err := rpc.NewMuxPool(clientPol, rpc.MuxPoolConfig{ConnsPerNode: 4, MaxStreamsPerConn: 256})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
-
-	member := cg.RoutingMember{NodeID: "node-A", Address: l.Addr().String(), Generation: 1}
-	var wg sync.WaitGroup
-	var completed atomic.Int32
-	for i := range 1000 {
+func openEightConns(t *testing.T, ctx context.Context, pool *rpc.MuxPool, member cg.RoutingMember, h *connCountingHandler, wg *sync.WaitGroup) {
+	t.Helper()
+	const conns = 8
+	for i := range conns {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			dst := make([]byte, size)
-			cctx, ccancel := context.WithTimeout(ctx, time.Duration(1+i%5)*time.Millisecond)
-			defer ccancel()
 			req := cg.Request{
 				Major: cg.ProtocolMajor, Operation: cg.ReadCached, GroupID: "g",
-				Key:      cg.BlockKey{VolumeUUID: [16]byte{1}, SliceID: uint64(i + 1), BlockLength: size},
-				Range:    cg.BlockRange{Offset: 0, Length: size},
-				Deadline: time.Now().Add(time.Second),
+				Key:      cg.BlockKey{VolumeUUID: [16]byte{2}, SliceID: 1, BlockIndex: uint32(i), BlockLength: 4096},
+				Range:    cg.BlockRange{Offset: 0, Length: 64},
+				Deadline: time.Now().Add(5 * time.Second),
 			}
-			_ = pool.CallInto(cctx, member, req, dst)
-			// Overwrite dst immediately upon return; -race catches any post-return readLoop write.
-			clear(dst)
-			dst[0] = byte(i)
-			completed.Add(1)
+			rep := pool.CallInto(ctx, member, req, make([]byte, 64))
+			if rep.Status != cg.Data {
+				t.Errorf("warmup call %d failed: %s", i, rep.Status)
+			}
 		}(i)
-	}
-	wg.Wait()
-	if completed.Load() != 1000 {
-		t.Fatalf("expected 1000 completed, got %d", completed.Load())
-	}
-	if pending := pool.PendingCount(); pending != 0 {
-		t.Fatalf("leaked pending streams: %d", pending)
+		deadline := time.Now().Add(5 * time.Second)
+		for !h.entered[i].Load() {
+			if time.Now().After(deadline) {
+				for _, g := range h.gates {
+					close(g)
+				}
+				wg.Wait()
+				t.Fatalf("warmup call %d did not enter handler", i)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 	}
 }
 
 func TestMuxRoundRobinBalance(t *testing.T) {
 	const conns = 8
 	serverPol, clientPol := newTestPolicies(t)
+	gates := make([]chan struct{}, conns)
+	for i := range gates {
+		gates[i] = make(chan struct{})
+	}
 	h := &connCountingHandler{
-		data: bytes.Repeat([]byte("R"), 4096),
-		gate: make(chan struct{}),
+		data:    bytes.Repeat([]byte("R"), 4096),
+		gates:   gates,
+		entered: make([]atomic.Bool, conns),
 	}
 	srv, err := rpc.NewServer(serverPol, h, rpc.ServerConfig{MaxConns: 64, MaxInFlight: 64})
 	if err != nil {
@@ -206,38 +252,13 @@ func TestMuxRoundRobinBalance(t *testing.T) {
 	defer pool.Close()
 
 	member := cg.RoutingMember{NodeID: "node-A", Address: rawL.Addr().String(), Generation: 1}
-	// Launch warmup calls sequentially while holding previous ones in-flight so
-	// lazy dial opens all 8 distinct connections deterministically.
 	var wg sync.WaitGroup
-	for i := range conns {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			req := cg.Request{
-				Major: cg.ProtocolMajor, Operation: cg.ReadCached, GroupID: "g",
-				Key:      cg.BlockKey{VolumeUUID: [16]byte{2}, SliceID: 1, BlockIndex: uint32(i), BlockLength: 4096},
-				Range:    cg.BlockRange{Offset: 0, Length: 64},
-				Deadline: time.Now().Add(5 * time.Second),
-			}
-			rep := pool.CallInto(ctx, member, req, make([]byte, 64))
-			if rep.Status != cg.Data {
-				t.Errorf("warmup call failed: %s", rep.Status)
-			}
-		}(i)
-		deadline := time.Now().Add(5 * time.Second)
-		for h.entered.Load() < int32(i+1) {
-			if time.Now().After(deadline) {
-				close(h.gate)
-				wg.Wait()
-				t.Fatalf("warmup call %d did not enter handler (got %d)", i, h.entered.Load())
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
+	openEightConns(t, ctx, pool, member, h, &wg)
+	for _, g := range gates {
+		close(g)
 	}
-	close(h.gate)
 	wg.Wait()
 
-	// Snapshot baseline bytes, then run 80 sequential calls (10 per conn under round-robin).
 	cl.mu.Lock()
 	base := append([]int(nil), cl.counts...)
 	cl.mu.Unlock()
@@ -259,11 +280,9 @@ func TestMuxRoundRobinBalance(t *testing.T) {
 	if len(after) != conns {
 		t.Fatalf("expected %d conns, got %d", conns, len(after))
 	}
-	total := 0
 	minDelta, maxDelta := int(^uint(0)>>1), 0
 	for i := range conns {
 		d := after[i] - base[i]
-		total += d
 		if d < minDelta {
 			minDelta = d
 		}
@@ -272,7 +291,100 @@ func TestMuxRoundRobinBalance(t *testing.T) {
 		}
 	}
 	if minDelta == 0 || maxDelta > minDelta*2 {
-		t.Fatalf("uneven round-robin distribution across %d conns: min=%d max=%d total=%d base=%v after=%v",
-			conns, minDelta, maxDelta, total, base, after)
+		t.Fatalf("uneven round-robin across %d conns: min=%d max=%d base=%v after=%v",
+			conns, minDelta, maxDelta, base, after)
+	}
+}
+
+func TestMuxRoundRobinPartialBusy(t *testing.T) {
+	const conns = 8
+	serverPol, clientPol := newTestPolicies(t)
+	gates := make([]chan struct{}, conns)
+	for i := range gates {
+		gates[i] = make(chan struct{})
+	}
+	h := &connCountingHandler{
+		data:    bytes.Repeat([]byte("P"), 4096),
+		gates:   gates,
+		entered: make([]atomic.Bool, conns),
+	}
+	srv, err := rpc.NewServer(serverPol, h, rpc.ServerConfig{MaxConns: 64, MaxInFlight: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawL, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl := &countingListener{Listener: rawL}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx, cl) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	pool, err := rpc.NewMuxPool(clientPol, rpc.MuxPoolConfig{ConnsPerNode: conns})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	member := cg.RoutingMember{NodeID: "node-A", Address: rawL.Addr().String(), Generation: 1}
+	var wg sync.WaitGroup
+	openEightConns(t, ctx, pool, member, h, &wg)
+
+	// Keep connections 0..5 busy and release only 6 and 7.
+	close(gates[6])
+	close(gates[7])
+	// Wait briefly until the two released warmup calls finish on the client.
+	time.Sleep(50 * time.Millisecond)
+
+	cl.mu.Lock()
+	base := append([]int(nil), cl.counts...)
+	cl.mu.Unlock()
+
+	for i := range 80 {
+		req := cg.Request{
+			Major: cg.ProtocolMajor, Operation: cg.ReadCached, GroupID: "g",
+			Key:      cg.BlockKey{VolumeUUID: [16]byte{3}, SliceID: 2, BlockIndex: uint32(i), BlockLength: 4096},
+			Range:    cg.BlockRange{Offset: 0, Length: 128},
+			Deadline: time.Now().Add(5 * time.Second),
+		}
+		rep := pool.CallInto(ctx, member, req, make([]byte, 128))
+		if rep.Status != cg.Data {
+			t.Fatalf("partial-busy call %d failed: %s", i, rep.Status)
+		}
+	}
+
+	cl.mu.Lock()
+	after := append([]int(nil), cl.counts...)
+	cl.mu.Unlock()
+	for i := range 6 {
+		close(gates[i])
+	}
+	wg.Wait()
+
+	deltas := make([]int, conns)
+	active := 0
+	minActive, maxActive := int(^uint(0)>>1), 0
+	for i := range conns {
+		d := after[i] - base[i]
+		deltas[i] = d
+		if d > 0 {
+			active++
+			if d < minActive {
+				minActive = d
+			}
+			if d > maxActive {
+				maxActive = d
+			}
+		}
+	}
+	// Under start+1 bias, conn 6 took ~70/80 and conn 7 took ~10/80 (ratio 7x).
+	// Advancing cursor to bestIdx+1 splits the 80 calls ~40/40 (ratio ~1x).
+	if active != 2 || maxActive > minActive*3/2 {
+		t.Fatalf("expected 2 idle conns balanced ~40/40, got active=%d deltas=%v", active, deltas)
 	}
 }

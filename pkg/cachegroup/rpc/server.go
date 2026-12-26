@@ -111,6 +111,9 @@ func NewServer(policy *auth.Policy, handler Handler, cfg ServerConfig) (*Server,
 	if policy == nil || handler == nil {
 		return nil, cg.Invalid
 	}
+	if cfg.MaxWriteBytes > 0 && cfg.MaxWriteBytes < frameClassSize(MaxFramePayload) {
+		return nil, cg.Invalid
+	}
 	cfg = cfg.withDefaults()
 	return &Server{
 		cfg:      cfg,
@@ -173,9 +176,10 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	}()
 	var hdrBuf [HeaderSize]byte
 	scratch := make([]byte, MaxFramePayload) // reused per-conn to avoid per-frame allocs
-	var dg deadlineGuard
 	for {
-		dg.refresh(s.cfg.IdleTimeout, time.Now(), secure.SetReadDeadline)
+		if s.cfg.IdleTimeout > 0 {
+			_ = secure.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
+		}
 		if _, err := io.ReadFull(secure, hdrBuf[:]); err != nil {
 			return
 		}

@@ -18,6 +18,7 @@ package rpc
 
 import (
 	"bytes"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -25,48 +26,8 @@ import (
 	"time"
 
 	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
+	"github.com/wsq2333/jcellar/pkg/cachegroup/auth"
 )
-
-func TestDeadlineGuard(t *testing.T) {
-	var dg deadlineGuard
-	var calls int
-	var last time.Time
-	set := func(ts time.Time) error {
-		calls++
-		last = ts
-		return nil
-	}
-
-	base := time.Unix(1000, 0)
-	// timeout <= 0 is a no-op.
-	dg.refresh(0, base, set)
-	if calls != 0 {
-		t.Fatalf("expected 0 calls for zero timeout, got %d", calls)
-	}
-
-	timeout := 4 * time.Second
-	dg.refresh(timeout, base, set)
-	if calls != 1 || !last.Equal(base.Add(timeout)) {
-		t.Fatalf("initial call failed: calls=%d last=%v", calls, last)
-	}
-	// Within timeout/4: throttled (effective deadline stays > 0.75*timeout).
-	dg.refresh(timeout, base.Add(999*time.Millisecond), set)
-	if calls != 1 {
-		t.Fatalf("expected throttled call, got %d", calls)
-	}
-	// At timeout/4: refreshed to now+timeout.
-	t1 := base.Add(time.Second)
-	dg.refresh(timeout, t1, set)
-	if calls != 2 || !last.Equal(t1.Add(timeout)) {
-		t.Fatalf("expected refresh at timeout/4: calls=%d last=%v", calls, last)
-	}
-	// After a long idle gap (>= timeout/4): refreshed to full timeout.
-	t2 := t1.Add(3 * time.Second)
-	dg.refresh(timeout, t2, set)
-	if calls != 3 || !last.Equal(t2.Add(timeout)) {
-		t.Fatalf("expected refresh after long idle: calls=%d last=%v", calls, last)
-	}
-}
 
 type writeCountingConn struct {
 	net.Conn
@@ -100,14 +61,9 @@ func TestPriorityWriterSingleWriteCoalesced(t *testing.T) {
 	doneRead := make(chan []byte, 1)
 	go func() {
 		out := make([]byte, HeaderSize+len(payload)+HeaderSize)
-		got := 0
-		for got < len(out) {
-			n, err := b.Read(out[got:])
-			if err != nil {
-				doneRead <- nil
-				return
-			}
-			got += n
+		if _, err := io.ReadFull(b, out); err != nil {
+			doneRead <- nil
+			return
 		}
 		doneRead <- out
 	}()
@@ -116,7 +72,6 @@ func TestPriorityWriterSingleWriteCoalesced(t *testing.T) {
 	if _, err := w.sendChunked(t.Context(), h, payload, true); err != nil {
 		t.Fatal(err)
 	}
-	// Second immediate header-only frame stays inside timeout/4 -> no extra SetWriteDeadline.
 	if err := w.sendFrame(t.Context(), FrameHeader{Op: OpControl, Flags: FlagPing | FlagEndStream}, nil, true); err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +99,126 @@ func TestPriorityWriterSingleWriteCoalesced(t *testing.T) {
 	if len(writes[1]) != HeaderSize {
 		t.Fatalf("header-only write length=%d, want %d", len(writes[1]), HeaderSize)
 	}
-	if got := wc.dlCnt.Load(); got != 1 {
-		t.Fatalf("expected SetWriteDeadline called once inside timeout/4, got %d", got)
+	if got := wc.dlCnt.Load(); got != 2 {
+		t.Fatalf("expected per-frame SetWriteDeadline (2 calls), got %d", got)
+	}
+}
+
+func TestCallIntoCancelMidStreamTrailingFrame(t *testing.T) {
+	a, b := net.Pipe()
+	defer b.Close()
+	pool, err := NewMuxPool(new(auth.Policy), MuxPoolConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mc := newMuxConn(pool, connKey{nodeID: "n1"}, a, auth.Peer{})
+	defer func() {
+		mc.fail(cg.Canceled)
+		<-mc.done
+	}()
+
+	const totalSize = 2 * MaxFramePayload
+	dst := make([]byte, totalSize)
+	ps := &pendingStream{
+		op:       OpReadCached,
+		dst:      dst,
+		expected: totalSize,
+		done:     make(chan struct{}),
+	}
+	if st := mc.register(3, ps); st != cg.OK {
+		t.Fatalf("register stream 3: %s", st)
+	}
+
+	writeFrame := func(h FrameHeader, payload []byte) {
+		t.Helper()
+		h.BodyLen = uint32(len(payload))
+		var hdr [HeaderSize]byte
+		h.Encode(&hdr)
+		if _, err := b.Write(hdr[:]); err != nil {
+			t.Fatal(err)
+		}
+		if len(payload) > 0 {
+			if _, err := b.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// 1. Server delivers the first 256 KiB Data frame (without EndStream).
+	firstFrame := bytes.Repeat([]byte{0x11}, MaxFramePayload)
+	writeFrame(FrameHeader{Op: OpReadCached, Status: WireData, StreamID: 3}, firstFrame)
+
+	// 2. Wait deterministically until client readLoop has copied frame 1 into dst.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mc.mu.Lock()
+		pos := ps.pos
+		mc.mu.Unlock()
+		if pos == MaxFramePayload {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("client readLoop did not consume frame 1 (pos=%d)", pos)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// 3. Cancel stream 3 and wait for the terminal done barrier.
+	resetSeen := make(chan FrameHeader, 1)
+	go func() {
+		var hdr [HeaderSize]byte
+		if _, err := io.ReadFull(b, hdr[:]); err != nil {
+			return
+		}
+		if h, st := DecodeHeader(&hdr); st == cg.OK {
+			resetSeen <- h
+		}
+	}()
+	mc.abort(3, cg.Canceled, true)
+	<-ps.done
+	select {
+	case h := <-resetSeen:
+		if h.StreamID != 3 || h.Flags != FlagReset|FlagEndStream {
+			t.Fatalf("unexpected reset header: %+v", h)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("reset frame not observed on server")
+	}
+
+	// 4. Caller immediately reuses dst with sentinel bytes.
+	sentinel := bytes.Repeat([]byte{0xAA}, totalSize)
+	copy(dst, sentinel)
+
+	// 5. Register a fence stream 5, then send trailing frame 2 for canceled stream 3
+	// followed immediately by the complete response for stream 5 so <-ps5.done
+	// proves readLoop has finished processing the late trailing frame.
+	ps5 := &pendingStream{
+		op:       OpReadCached,
+		dst:      make([]byte, 4),
+		expected: 4,
+		done:     make(chan struct{}),
+	}
+	if st := mc.register(5, ps5); st != cg.OK {
+		t.Fatalf("register stream 5: %s", st)
+	}
+	trailingFrame := bytes.Repeat([]byte{0x22}, MaxFramePayload)
+	writeFrame(FrameHeader{Op: OpReadCached, Flags: FlagEndStream, Status: WireData, StreamID: 3}, trailingFrame)
+	writeFrame(FrameHeader{Op: OpReadCached, Flags: FlagEndStream, Status: WireData, StreamID: 5}, []byte("done"))
+
+	select {
+	case <-ps5.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fence stream 5 did not complete")
+	}
+	if ps5.status != cg.Data || string(ps5.dst) != "done" {
+		t.Fatalf("fence stream 5 bad reply: status=%s dst=%q", ps5.status, ps5.dst)
+	}
+
+	// 6. Verify dst was never mutated after abort returned and no streams leaked.
+	if !bytes.Equal(dst, sentinel) {
+		t.Fatal("late trailing frame mutated caller dst after cancellation")
+	}
+	if got := mc.inFlight.Load(); got != 0 {
+		t.Fatalf("expected 0 in-flight streams, got %d", got)
 	}
 }

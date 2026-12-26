@@ -91,21 +91,8 @@ func (b *frameBuf) Release() {
 	b.backing = nil
 }
 
-// deadlineGuard throttles SetReadDeadline / SetWriteDeadline syscalls on active
-// streams while keeping the effective timeout within [0.75*timeout, timeout].
-type deadlineGuard struct {
-	last time.Time
-}
-
-func (g *deadlineGuard) refresh(timeout time.Duration, now time.Time, set func(time.Time) error) {
-	if timeout <= 0 {
-		return
-	}
-	if g.last.IsZero() || now.Sub(g.last) >= timeout/4 {
-		_ = set(now.Add(timeout))
-		g.last = now
-	}
-}
+// deadlineGuard removed: keeping per-frame deadlines avoids shortening
+// slow ReadThrough budgets when IdleTimeout == WorkTimeout.
 
 type outFrame struct {
 	header FrameHeader
@@ -217,7 +204,6 @@ func (w *priorityWriter) complete(f *outFrame, err error) {
 func (w *priorityWriter) loop() {
 	defer close(w.done)
 	var hdr [HeaderSize]byte
-	var dg deadlineGuard
 	for {
 		w.mu.Lock()
 		if w.closed {
@@ -230,7 +216,7 @@ func (w *priorityWriter) loop() {
 			<-w.notify
 			continue
 		}
-		dg.refresh(w.writeTimeout, time.Now(), w.conn.SetWriteDeadline)
+		_ = w.conn.SetWriteDeadline(time.Now().Add(w.writeTimeout))
 		var err error
 		if f.frame != nil {
 			f.header.BodyLen = uint32(len(f.frame.bytes) - HeaderSize)

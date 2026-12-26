@@ -55,7 +55,7 @@ func (f *callOnlyRPC) Call(_ context.Context, _ cg.RoutingMember, q cg.Request) 
 
 type intoStaticTopo struct{ ring *cg.RingView }
 
-func (t *intoStaticTopo) Current() *cg.RingView       { return t.ring }
+func (t *intoStaticTopo) Current() *cg.RingView         { return t.ring }
 func (t *intoStaticTopo) Refresh(context.Context) error { return nil }
 
 func newIntoTopology(t *testing.T, nodeID string) *intoStaticTopo {

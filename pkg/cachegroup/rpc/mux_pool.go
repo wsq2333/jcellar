@@ -187,10 +187,11 @@ func (c *muxConn) failAndUnlock(st cg.Status) {
 func (c *muxConn) readLoop() {
 	defer close(c.done)
 	var hdrBuf [HeaderSize]byte
-	scratch := make([]byte, MaxFramePayload) // reused per-conn to avoid per-chunk allocs
-	var dg deadlineGuard
+	scratch := make([]byte, MaxFramePayload) // reused per-conn to eliminate per-chunk allocs
 	for {
-		dg.refresh(c.pool.cfg.IdleTimeout, time.Now(), c.conn.SetReadDeadline)
+		if c.pool.cfg.IdleTimeout > 0 {
+			_ = c.conn.SetReadDeadline(time.Now().Add(c.pool.cfg.IdleTimeout))
+		}
 		if _, err := io.ReadFull(c.conn, hdrBuf[:]); err != nil {
 			c.fail(classifyReadErr(err))
 			return
@@ -349,6 +350,9 @@ func NewMuxPool(policy *auth.Policy, cfg MuxPoolConfig) (*MuxPool, error) {
 	if policy == nil {
 		return nil, cg.Invalid
 	}
+	if cfg.MaxWriteBytes > 0 && cfg.MaxWriteBytes < frameClassSize(MaxFramePayload) {
+		return nil, cg.Invalid
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &MuxPool{
 		policy:  policy,
@@ -416,8 +420,10 @@ func (p *MuxPool) acquire(ctx context.Context, key connKey) (*muxConn, cg.Status
 		needDial := len(list) < p.cfg.ConnsPerNode
 		if n := len(list); n > 0 {
 			start := p.rr[key] % uint64(n)
+			bestIdx := -1
 			for i := range n {
-				c := list[(start+uint64(i))%uint64(n)]
+				idx := int((start + uint64(i)) % uint64(n))
+				c := list[idx]
 				if c.isClosed() {
 					continue
 				}
@@ -429,9 +435,12 @@ func (p *MuxPool) acquire(ctx context.Context, key connKey) (*muxConn, cg.Status
 				}
 				if best == nil || c.inFlight.Load() < best.inFlight.Load() {
 					best = c
+					bestIdx = idx
 				}
 			}
-			p.rr[key] = start + 1
+			if bestIdx >= 0 {
+				p.rr[key] = uint64(bestIdx) + 1
+			}
 		}
 		// Reuse existing healthy connection if pool is full or under light load.
 		if best != nil && (!needDial || best.inFlight.Load() == 0) {
