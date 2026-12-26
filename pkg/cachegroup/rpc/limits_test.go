@@ -50,7 +50,7 @@ func TestWriterCancellationBudget(t *testing.T) {
 	if err := conn.(*net.TCPConn).SetWriteBuffer(4096); err != nil {
 		t.Fatal(err)
 	}
-	w := newPriorityWriter(conn, 15*time.Second, 4, MaxFramePayload+poolClasses[0])
+	w := newPriorityWriter(conn, 15*time.Second, 4, frameClassSize(MaxFramePayload)+frameClassSize(1))
 	defer w.close()
 	h := FrameHeader{Op: OpKVPut, StreamID: 1, Flags: FlagEndStream}
 	if err := w.enqueue(&outFrame{header: h}, make([]byte, MaxFramePayload)); err != nil {
@@ -97,7 +97,7 @@ func TestWriterCancellationBudget(t *testing.T) {
 		w.mu.Lock()
 		frames, used := w.frames, w.bytes
 		w.mu.Unlock()
-		if frames != 1 || used != MaxFramePayload {
+		if frames != 1 || used != frameClassSize(MaxFramePayload) {
 			t.Fatal("leaked queued frame", frames, used)
 		}
 	}

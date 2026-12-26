@@ -39,6 +39,12 @@ type Topology interface {
 type RPC interface {
 	Call(context.Context, cg.RoutingMember, cg.Request) cg.Reply
 }
+
+// IntoRPC is an optional extension implemented by transports that can receive
+// response bytes directly into a caller-owned slice without an extra copy.
+type IntoRPC interface {
+	CallInto(context.Context, cg.RoutingMember, cg.Request, []byte) cg.Reply
+}
 type Direct interface {
 	ReadDirect(context.Context, cg.Request) ([]byte, error)
 }
@@ -87,11 +93,13 @@ func (r *Reader) ReadMapping(ctx context.Context, m cg.SliceMapping, off uint32,
 		if k.SliceID == 0 {
 			clear(part)
 		} else {
-			data, err := r.read(ctx, k, span)
+			data, err := r.readInto(ctx, k, span, part)
 			if err != nil {
 				return n, err
 			}
-			copy(part, data)
+			if !sameBacking(data, part) {
+				copy(part, data)
+			}
 		}
 		off += span.Length
 		n += int(span.Length)
@@ -113,25 +121,38 @@ func (r *Reader) route(k cg.BlockKey, failed *cg.RoutingMember) (cg.RoutingMembe
 	m, ok := v.Owner(k)
 	return m, v.Revision(), ok
 }
-func (r *Reader) attempt(ctx context.Context, m cg.RoutingMember, q cg.Request) ([]byte, cg.Status) {
+func sameBacking(a, b []byte) bool {
+	return len(a) > 0 && len(b) > 0 && &a[0] == &b[0]
+}
+
+func (r *Reader) callRPC(ctx context.Context, m cg.RoutingMember, q cg.Request, dst []byte) cg.Reply {
+	if dst != nil {
+		if into, ok := r.RPC.(IntoRPC); ok {
+			return into.CallInto(ctx, m, q, dst)
+		}
+	}
+	return r.RPC.Call(ctx, m, q)
+}
+
+func (r *Reader) attemptInto(ctx context.Context, m cg.RoutingMember, q cg.Request, dst []byte) ([]byte, cg.Status) {
 	deadline, _ := ctx.Deadline()
 	c, stop := context.WithTimeout(ctx, min(r.Attempt, time.Until(deadline)/2))
 	defer stop()
 	q.Deadline, _ = c.Deadline()
-	data, st := q.Result(r.RPC.Call(c, m, q))
+	data, st := q.Result(r.callRPC(c, m, q, dst))
 	if st == cg.Deadline && ctx.Err() == nil {
 		return nil, cg.Unavailable
 	}
 	return data, st
 }
-func (r *Reader) read(ctx context.Context, k cg.BlockKey, span cg.BlockRange) ([]byte, error) {
+func (r *Reader) readInto(ctx context.Context, k cg.BlockKey, span cg.BlockRange, dst []byte) ([]byte, error) {
 	deadline, _ := ctx.Deadline()
 	m, rev, ok := r.route(k, nil)
 	q := cg.Request{Major: cg.ProtocolMajor, Operation: cg.ReadCached, GroupID: r.Group, Key: k, Range: span, Deadline: deadline, SeenRevision: rev}
 	st := cg.Miss
 	if ok {
 		var data []byte
-		data, st = r.attempt(ctx, m, q)
+		data, st = r.attemptInto(ctx, m, q, dst)
 		if st == cg.Denied {
 			return nil, cg.Denied
 		}
@@ -157,7 +178,7 @@ func (r *Reader) read(ctx context.Context, k cg.BlockKey, span cg.BlockRange) ([
 			}
 			m, q.SeenRevision, ok = r.route(k, &m)
 			if ok {
-				data, st = r.attempt(ctx, m, q)
+				data, st = r.attemptInto(ctx, m, q, dst)
 				if st == cg.Denied {
 					return nil, cg.Denied
 				}
@@ -179,7 +200,7 @@ func (r *Reader) read(ctx context.Context, k cg.BlockKey, span cg.BlockRange) ([
 		return nil, err
 	}
 	if r.ColdReadPolicy == ColdReadOwnerPull {
-		return r.readOwnerPull(ctx, m, q, ok, st, deadline)
+		return r.readOwnerPull(ctx, m, q, ok, st, deadline, dst)
 	}
 	action := cg.AfterCacheRead(st, r.Direct != nil, true)
 	if action == cg.ReadSource {
@@ -229,7 +250,7 @@ func (r *Reader) read(ctx context.Context, k cg.BlockKey, span cg.BlockRange) ([
 		return nil, err
 	}
 	q.Operation = cg.ReadThrough
-	data, status := q.Result(r.RPC.Call(ctx, m, q))
+	data, status := q.Result(r.callRPC(ctx, m, q, dst))
 	if status != cg.Data {
 		return nil, status
 	}
@@ -241,7 +262,7 @@ func (r *Reader) read(ctx context.Context, k cg.BlockKey, span cg.BlockRange) ([
 // owner failures fall back to Direct (without submitting background Loads).
 // Without Direct, a transient Busy retries the same owner once after a bounded
 // cancelable backoff within the original deadline.
-func (r *Reader) readOwnerPull(ctx context.Context, m cg.RoutingMember, q cg.Request, ok bool, cacheStatus cg.Status, deadline time.Time) ([]byte, error) {
+func (r *Reader) readOwnerPull(ctx context.Context, m cg.RoutingMember, q cg.Request, ok bool, cacheStatus cg.Status, deadline time.Time, dst []byte) ([]byte, error) {
 	if cacheStatus == cg.Denied {
 		return nil, cg.Denied
 	}
@@ -254,10 +275,10 @@ func (r *Reader) readOwnerPull(ctx context.Context, m cg.RoutingMember, q cg.Req
 		var data []byte
 		var rtStatus cg.Status
 		if r.Direct != nil {
-			data, rtStatus = r.attempt(ctx, m, rtReq)
+			data, rtStatus = r.attemptInto(ctx, m, rtReq, dst)
 		} else {
 			rtReq.Deadline = deadline
-			data, rtStatus = rtReq.Result(r.RPC.Call(ctx, m, rtReq))
+			data, rtStatus = rtReq.Result(r.callRPC(ctx, m, rtReq, dst))
 		}
 		if rtStatus == cg.Denied {
 			return nil, cg.Denied
@@ -284,7 +305,7 @@ func (r *Reader) readOwnerPull(ctx context.Context, m cg.RoutingMember, q cg.Req
 				return nil, err
 			}
 			rtReq.Deadline = deadline
-			data, rtStatus = rtReq.Result(r.RPC.Call(ctx, m, rtReq))
+			data, rtStatus = rtReq.Result(r.callRPC(ctx, m, rtReq, dst))
 			if rtStatus == cg.Denied {
 				return nil, cg.Denied
 			}

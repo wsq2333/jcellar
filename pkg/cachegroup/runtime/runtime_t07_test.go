@@ -76,8 +76,13 @@ func TestRuntimeNodeAndClientConfigValidation(t *testing.T) {
 		t.Fatalf("persistDrain with Directories failed: %v", err)
 	}
 	cr, err = both.clientRuntime(cg.RingSpecV2)
-	if err != nil || cr.rpcMode != "binary" || cr.coldReadPolicy != client.ColdReadOwnerPull || cr.maxConnsPerNode != 2 || cr.topo.RingSpec != cg.RingSpecV2 {
+	if err != nil || cr.rpcMode != "binary" || cr.coldReadPolicy != client.ColdReadOwnerPull || cr.maxConnsPerNode != 8 || cr.topo.RingSpec != cg.RingSpecV2 {
 		t.Fatalf("unexpected binary client config: %+v err=%v", cr, err)
+	}
+	both.ClientRuntime.MaxConnsPerNode = 2
+	cr, err = both.clientRuntime(cg.RingSpecV2)
+	if err != nil || cr.maxConnsPerNode != 2 {
+		t.Fatalf("explicit MaxConnsPerNode override failed: %+v err=%v", cr, err)
 	}
 
 	// Invalid node configs.

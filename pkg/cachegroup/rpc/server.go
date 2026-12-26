@@ -173,10 +173,9 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	}()
 	var hdrBuf [HeaderSize]byte
 	scratch := make([]byte, MaxFramePayload) // reused per-conn to avoid per-frame allocs
+	var dg deadlineGuard
 	for {
-		if s.cfg.IdleTimeout > 0 {
-			_ = secure.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
-		}
+		dg.refresh(s.cfg.IdleTimeout, time.Now(), secure.SetReadDeadline)
 		if _, err := io.ReadFull(secure, hdrBuf[:]); err != nil {
 			return
 		}

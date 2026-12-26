@@ -21,14 +21,95 @@ import (
 	"context"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	cg "github.com/wsq2333/jcellar/pkg/cachegroup"
 )
 
+// Dedicated send-frame pools include the 32B header prefix so data frames are
+// encrypted and written in one call without spilling 256 KiB payloads into the
+// generic 1 MiB buffer class.
+var (
+	framePoolClasses = [...]int{
+		HeaderSize + (64 << 10),
+		HeaderSize + MaxFramePayload,
+	}
+	framePools [len(framePoolClasses)]sync.Pool
+)
+
+func init() {
+	for i, size := range framePoolClasses {
+		sz := size
+		framePools[i].New = func() any {
+			b := make([]byte, sz)
+			return &b
+		}
+	}
+}
+
+func framePoolIndex(payloadLen int) int {
+	total := HeaderSize + payloadLen
+	for i, size := range framePoolClasses {
+		if total <= size {
+			return i
+		}
+	}
+	return -1
+}
+
+func frameClassSize(payloadLen int) int {
+	if payloadLen == 0 {
+		return 0
+	}
+	idx := framePoolIndex(payloadLen)
+	if idx < 0 {
+		return -1
+	}
+	return framePoolClasses[idx]
+}
+
+type frameBuf struct {
+	bytes    []byte
+	poolIdx  int
+	backing  *[]byte
+	released atomic.Bool
+}
+
+func acquireFrameBuf(payloadLen int) *frameBuf {
+	idx := framePoolIndex(payloadLen)
+	bp := framePools[idx].Get().(*[]byte)
+	return &frameBuf{bytes: (*bp)[:HeaderSize+payloadLen], poolIdx: idx, backing: bp}
+}
+
+func (b *frameBuf) Release() {
+	if b == nil || !b.released.CompareAndSwap(false, true) {
+		return
+	}
+	framePools[b.poolIdx].Put(b.backing)
+	b.bytes = nil
+	b.backing = nil
+}
+
+// deadlineGuard throttles SetReadDeadline / SetWriteDeadline syscalls on active
+// streams while keeping the effective timeout within [0.75*timeout, timeout].
+type deadlineGuard struct {
+	last time.Time
+}
+
+func (g *deadlineGuard) refresh(timeout time.Duration, now time.Time, set func(time.Time) error) {
+	if timeout <= 0 {
+		return
+	}
+	if g.last.IsZero() || now.Sub(g.last) >= timeout/4 {
+		_ = set(now.Add(timeout))
+		g.last = now
+	}
+}
+
 type outFrame struct {
 	header FrameHeader
-	owned  *BufRef
+	frame  *frameBuf
 	charge int
 	elem   *list.Element // non-nil only while linked, under mu
 	done   chan error
@@ -73,9 +154,9 @@ func (w *priorityWriter) enqueue(f *outFrame, payload []byte) error {
 	if f.header.Flags&(FlagPing|FlagReset) == 0 {
 		limit--
 	}
-	f.charge = len(payload)
-	if i := poolClassFor(f.charge); f.charge > 0 && i >= 0 {
-		f.charge = poolClasses[i]
+	f.charge = frameClassSize(len(payload))
+	if f.charge < 0 {
+		return cg.Invalid
 	}
 	w.mu.Lock()
 	if w.closed {
@@ -90,8 +171,8 @@ func (w *priorityWriter) enqueue(f *outFrame, payload []byte) error {
 	w.bytes += f.charge
 	if len(payload) > 0 {
 		w.mu.Unlock()
-		f.owned = AcquireBuf(len(payload))
-		copy(f.owned.Bytes, payload)
+		f.frame = acquireFrameBuf(len(payload))
+		copy(f.frame.bytes[HeaderSize:], payload)
 		w.mu.Lock()
 		if w.closed {
 			w.mu.Unlock()
@@ -123,7 +204,7 @@ func (w *priorityWriter) popLocked() *outFrame {
 }
 
 func (w *priorityWriter) complete(f *outFrame, err error) {
-	f.owned.Release()
+	f.frame.Release()
 	w.mu.Lock()
 	w.frames--
 	w.bytes -= f.charge
@@ -136,6 +217,7 @@ func (w *priorityWriter) complete(f *outFrame, err error) {
 func (w *priorityWriter) loop() {
 	defer close(w.done)
 	var hdr [HeaderSize]byte
+	var dg deadlineGuard
 	for {
 		w.mu.Lock()
 		if w.closed {
@@ -148,16 +230,16 @@ func (w *priorityWriter) loop() {
 			<-w.notify
 			continue
 		}
-		var payload []byte
-		if f.owned != nil {
-			payload = f.owned.Bytes
-		}
-		f.header.BodyLen = uint32(len(payload))
-		f.header.Encode(&hdr)
-		_ = w.conn.SetWriteDeadline(time.Now().Add(w.writeTimeout))
-		err := writeFull(w.conn, hdr[:])
-		if err == nil && len(payload) > 0 {
-			err = writeFull(w.conn, payload)
+		dg.refresh(w.writeTimeout, time.Now(), w.conn.SetWriteDeadline)
+		var err error
+		if f.frame != nil {
+			f.header.BodyLen = uint32(len(f.frame.bytes) - HeaderSize)
+			f.header.Encode((*[HeaderSize]byte)(f.frame.bytes[:HeaderSize]))
+			err = writeFull(w.conn, f.frame.bytes)
+		} else {
+			f.header.BodyLen = 0
+			f.header.Encode(&hdr)
+			err = writeFull(w.conn, hdr[:])
 		}
 		w.complete(f, err)
 		if err != nil {

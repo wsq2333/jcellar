@@ -247,6 +247,23 @@ func (o *observedRPC) Reselect() { o.reselect.Inc() }
 func (o *observedRPC) Call(ctx context.Context, m cg.RoutingMember, q cg.Request) cg.Reply {
 	start := time.Now()
 	reply := o.RPC.Call(ctx, m, q)
+	o.recordCall(start, m, q, reply)
+	return reply
+}
+
+func (o *observedRPC) CallInto(ctx context.Context, m cg.RoutingMember, q cg.Request, dst []byte) cg.Reply {
+	start := time.Now()
+	var reply cg.Reply
+	if into, ok := o.RPC.(client.IntoRPC); ok {
+		reply = into.CallInto(ctx, m, q, dst)
+	} else {
+		reply = o.RPC.Call(ctx, m, q)
+	}
+	o.recordCall(start, m, q, reply)
+	return reply
+}
+
+func (o *observedRPC) recordCall(start time.Time, m cg.RoutingMember, q cg.Request, reply cg.Reply) {
 	data, st := q.Result(reply)
 	o.rpc.WithLabelValues(string(q.Operation), string(st)).Observe(time.Since(start).Seconds())
 	if st == cg.Data {
@@ -268,7 +285,6 @@ func (o *observedRPC) Call(ctx context.Context, m cg.RoutingMember, q cg.Request
 			}
 		}
 	}
-	return reply
 }
 
 func (o *observedRPC) ReadDirect(ctx context.Context, q cg.Request) ([]byte, error) {

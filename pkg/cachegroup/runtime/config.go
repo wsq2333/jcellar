@@ -112,7 +112,7 @@ type NodeRuntimeConfig struct {
 type ClientRuntimeConfig struct {
 	RPCMode             string `json:"RPCMode,omitempty"`             // "http" (default) | "binary"
 	ColdReadPolicy      string `json:"ColdReadPolicy,omitempty"`      // "direct_first" (default) | "owner_pull"
-	MaxConnsPerNode     int    `json:"MaxConnsPerNode,omitempty"`     // http: default 32; binary: default 2
+	MaxConnsPerNode     int    `json:"MaxConnsPerNode,omitempty"`     // http: default 32; binary: default 8
 	MaxStreamsPerConn   int    `json:"MaxStreamsPerConn,omitempty"`   // binary only
 	ReaderTimeoutSecs   int    `json:"ReaderTimeoutSecs,omitempty"`   // default 10
 	ReaderAttemptSecs   int    `json:"ReaderAttemptSecs,omitempty"`   // default 2
@@ -277,7 +277,7 @@ func (c Config) clientRuntime(ringSpec string) (resolvedClientRuntime, error) {
 	maxConns := cr.MaxConnsPerNode
 	if maxConns == 0 {
 		if rpcMode == "binary" {
-			maxConns = 2
+			maxConns = 8
 		} else {
 			maxConns = 32
 		}

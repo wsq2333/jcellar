@@ -33,7 +33,7 @@ import (
 // MuxPoolConfig tunes per-node multiplexed mTLS connections.
 type MuxPoolConfig struct {
 	MaxWriteBytes     int           // Per connection, including socket writes (default 32 MiB)
-	ConnsPerNode      int           // Persistent mTLS connections per (NodeID, Gen, Addr) (default 2)
+	ConnsPerNode      int           // Persistent mTLS connections per (NodeID, Gen, Addr) (default 8)
 	MaxStreamsPerConn int           // Concurrent streams per connection (default 256)
 	DialTimeout       time.Duration // TCP + mTLS dial timeout (default 10s)
 	WriteTimeout      time.Duration // Per-frame write deadline (default 30s)
@@ -42,7 +42,7 @@ type MuxPoolConfig struct {
 
 func (c MuxPoolConfig) withDefaults() MuxPoolConfig {
 	if c.ConnsPerNode <= 0 {
-		c.ConnsPerNode = 2
+		c.ConnsPerNode = 8
 	}
 	if c.MaxStreamsPerConn <= 0 {
 		c.MaxStreamsPerConn = 256
@@ -187,11 +187,10 @@ func (c *muxConn) failAndUnlock(st cg.Status) {
 func (c *muxConn) readLoop() {
 	defer close(c.done)
 	var hdrBuf [HeaderSize]byte
-	scratch := make([]byte, MaxFramePayload) // reused per-conn to eliminate per-chunk allocs
+	scratch := make([]byte, MaxFramePayload) // reused per-conn to avoid per-chunk allocs
+	var dg deadlineGuard
 	for {
-		if c.pool.cfg.IdleTimeout > 0 {
-			_ = c.conn.SetReadDeadline(time.Now().Add(c.pool.cfg.IdleTimeout))
-		}
+		dg.refresh(c.pool.cfg.IdleTimeout, time.Now(), c.conn.SetReadDeadline)
 		if _, err := io.ReadFull(c.conn, hdrBuf[:]); err != nil {
 			c.fail(classifyReadErr(err))
 			return
@@ -342,6 +341,7 @@ type MuxPool struct {
 	busyWriteQueue atomic.Uint64
 	mu             sync.Mutex
 	conns          map[connKey][]*muxConn
+	rr             map[connKey]uint64
 	dialing        map[connKey]chan struct{}
 }
 
@@ -356,6 +356,7 @@ func NewMuxPool(policy *auth.Policy, cfg MuxPoolConfig) (*MuxPool, error) {
 		ctx:     ctx,
 		cancel:  cancel,
 		conns:   make(map[connKey][]*muxConn),
+		rr:      make(map[connKey]uint64),
 		dialing: make(map[connKey]chan struct{}),
 	}, nil
 }
@@ -367,6 +368,7 @@ func (p *MuxPool) Close() {
 	for k, list := range p.conns {
 		all = append(all, list...)
 		delete(p.conns, k)
+		delete(p.rr, k)
 	}
 	p.mu.Unlock()
 	for _, c := range all {
@@ -387,6 +389,7 @@ func (p *MuxPool) evictConn(target *muxConn) {
 			list = list[:last]
 			if len(list) == 0 {
 				delete(p.conns, target.key)
+				delete(p.rr, target.key)
 			} else {
 				p.conns[target.key] = list
 			}
@@ -411,19 +414,24 @@ func (p *MuxPool) acquire(ctx context.Context, key connKey) (*muxConn, cg.Status
 		var best *muxConn
 		list := p.conns[key]
 		needDial := len(list) < p.cfg.ConnsPerNode
-		for _, c := range list {
-			if c.isClosed() {
-				continue
+		if n := len(list); n > 0 {
+			start := p.rr[key] % uint64(n)
+			for i := range n {
+				c := list[(start+uint64(i))%uint64(n)]
+				if c.isClosed() {
+					continue
+				}
+				// Re-verify peer revocation/expiry before reusing an idle session (I5).
+				if p.policy.CheckNode(c.peer, key.nodeID) != nil {
+					p.mu.Unlock()
+					c.fail(cg.Denied)
+					return nil, cg.Denied
+				}
+				if best == nil || c.inFlight.Load() < best.inFlight.Load() {
+					best = c
+				}
 			}
-			// Re-verify peer revocation/expiry before reusing an idle session (I5).
-			if p.policy.CheckNode(c.peer, key.nodeID) != nil {
-				p.mu.Unlock()
-				c.fail(cg.Denied)
-				return nil, cg.Denied
-			}
-			if best == nil || c.inFlight.Load() < best.inFlight.Load() {
-				best = c
-			}
+			p.rr[key] = start + 1
 		}
 		// Reuse existing healthy connection if pool is full or under light load.
 		if best != nil && (!needDial || best.inFlight.Load() == 0) {
